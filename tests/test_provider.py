@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from providers import (
     ChatChunk,
     ChatRequest,
@@ -8,6 +10,7 @@ from providers import (
     ProviderRegistry,
     create_default_registry,
 )
+from providers.base import ProviderResponseError
 
 
 class FakeResponse:
@@ -74,6 +77,30 @@ def test_llama_adapter_supports_canonical_and_legacy_calls_without_network():
     assert list(provider.stream("demo", "hi")) == ["he", "llo"]
     assert provider.health().healthy
     assert session.calls
+
+
+def test_local_llama_chat_disables_environment_proxies_and_redirects(monkeypatch):
+    class RedirectingSession:
+        trust_env = True
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def request(self, method, url, **kwargs):
+            assert not self.trust_env
+            assert kwargs["allow_redirects"] is False
+            assert method == "post" and url == "http://127.0.0.1:8080/v1/chat/completions"
+            response = FakeResponse()
+            response.status_code = 307
+            return response
+
+    monkeypatch.setattr("providers.llama_cpp.requests.Session", RedirectingSession)
+    provider = LlamaCppProvider("http://127.0.0.1:8080/v1", loopback_only=True)
+    with pytest.raises(ProviderResponseError, match="redirected"):
+        provider.chat(ChatRequest("demo", message="local excerpt"))
 
 
 def test_default_registry_is_explicit_and_constructs_only_on_create():

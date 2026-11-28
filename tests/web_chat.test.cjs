@@ -24,17 +24,25 @@ const DEFAULT_CHAT_CONFIG = Object.freeze({
   max_reply_tokens: 256,
   request_timeout_ms: CHAT_TIMEOUT_MS,
 });
-const ALLOWED_ENDPOINTS = new Set(["/status", "/chat/config", "/chat", "/chat/stream"]);
+const ALLOWED_ENDPOINTS = new Set(["/status", "/chat/config", "/knowledge/files", "/chat", "/chat/stream"]);
 
 class FakeElement {
   constructor(tagName = "div") {
     this.tagName = tagName.toUpperCase();
     this.value = "";
-    this.textContent = "";
     this.className = "";
     this.hidden = false;
     this.disabled = false;
     this.children = [];
+    this._textContent = "";
+    Object.defineProperty(this, "textContent", {
+      get: () => this._textContent + this.children.map((child) => child.textContent).join(""),
+      set: (value) => {
+        this._textContent = String(value);
+        for (const child of this.children) child.parentNode = null;
+        this.children = [];
+      },
+    });
     this.attributes = new Map();
     this.listeners = new Map();
     this.parentNode = null;
@@ -210,6 +218,9 @@ function makePage(options = {}) {
     "new-conversation-button": new FakeElement("button"),
     "stop-button": new FakeElement("button"),
     "stream-replies": new FakeElement("input"),
+    "knowledge-mode": new FakeElement("input"),
+    "knowledge-status": new FakeElement("p"),
+    "knowledge-file-list": new FakeElement("fieldset"),
     conversation: new FakeElement("section"),
     "empty-state": new FakeElement("div"),
     notice: new FakeElement("p"),
@@ -222,6 +233,7 @@ function makePage(options = {}) {
   elements.conversation.append(elements["empty-state"]);
   elements["message-input"].maxLength = 1536;
   elements["stream-replies"].checked = false;
+  elements["knowledge-mode"].checked = false;
   elements["stop-button"].hidden = true;
   elements["stop-button"].disabled = true;
   const storage = options.storage || makeStorage();
@@ -257,6 +269,7 @@ function makePage(options = {}) {
   const streamOutcomes = [];
   const statusOutcomes = [];
   const configOutcomes = [...(options.configOutcomes || [])];
+  const knowledgeFilesOutcome = options.knowledgeFiles || { enabled: false, files: [] };
   const requests = [];
 
   function fetchFake(url, options = {}) {
@@ -279,6 +292,10 @@ function makePage(options = {}) {
       const outcome = configOutcomes.shift();
       if (typeof outcome === "function") return outcome(request);
       return Promise.resolve(outcome ?? makeResponse(chatConfig));
+    }
+    if (request.url === "/knowledge/files") {
+      if (typeof knowledgeFilesOutcome === "function") return knowledgeFilesOutcome(request);
+      return Promise.resolve(makeResponse(knowledgeFilesOutcome));
     }
     if (request.url === "/chat/stream") {
       const outcome = streamOutcomes.shift();
@@ -358,6 +375,9 @@ function makePage(options = {}) {
     configRequests() {
       return requests.filter((request) => request.url === "/chat/config");
     },
+    knowledgeRequests() {
+      return requests.filter((request) => request.url === "/knowledge/files");
+    },
   };
 }
 
@@ -396,6 +416,171 @@ function messageArticles(page) {
 function bodyText(article) {
   return article.children.find((child) => child.classList.contains("message-body")).textContent;
 }
+
+function knowledgeFileCheckbox(page, id) {
+  for (const label of page.elements["knowledge-file-list"].children) {
+    const checkbox = label.children.find((child) => child.tagName === "INPUT");
+    if (checkbox?.getAttribute("data-knowledge-file-id") === id) return checkbox;
+  }
+  return null;
+}
+
+function descendants(element, className) {
+  const matches = [];
+  for (const child of element.children) {
+    if (child.classList.contains(className)) matches.push(child);
+    matches.push(...descendants(child, className));
+  }
+  return matches;
+}
+
+test("knowledge answers use only selected files, show verified sources, and stay out of chat history", async () => {
+  const page = await readyPage({ knowledgeFiles: {
+    enabled: true,
+    files: [
+      { id: "handoff-a", path: "甲组/交接.md" },
+      { id: "handoff-b", path: "乙组/交接.md" },
+    ],
+  } });
+  assert.equal(page.knowledgeRequests().length, 1);
+  assert.equal(page.elements["knowledge-mode"].disabled, false);
+
+  page.enqueue({ content: "The ordinary chat remains available." });
+  await submitInput(page, "Ordinary question");
+  const ordinaryHistory = stateHistory(page);
+  assert.equal(ordinaryHistory.length, 2);
+  await toggleSaving(page, true);
+
+  const fileA = knowledgeFileCheckbox(page, "handoff-a");
+  assert.ok(fileA);
+  fileA.checked = true;
+  fileA.dispatch("change");
+  page.elements["stream-replies"].checked = true;
+  page.elements["knowledge-mode"].checked = true;
+  page.elements["knowledge-mode"].dispatch("change");
+  assert.equal(page.elements["stream-replies"].checked, false);
+  assert.equal(page.elements["stream-replies"].disabled, true);
+
+  const unsafeExcerpt = '<img src=x onerror="alert(1)"> 蓝桦项目的验收窗口为 17 分钟。';
+  page.enqueue({
+    content: "The acceptance window is 17 minutes [1].",
+    metadata: {
+      citation_status: "verified",
+      sources: [{ id: 1, path: "甲组/交接.md", line_start: 3, line_end: 3, excerpt: unsafeExcerpt }],
+    },
+  });
+  await submitInput(page, "What is the blue birch project's acceptance window?");
+  const knowledgeRequestA = page.chatRequests().at(-1);
+  assert.deepEqual(knowledgeRequestA.json, {
+    message: "What is the blue birch project's acceptance window?",
+    knowledge_file_ids: ["handoff-a"],
+  });
+  const knowledgeQuestion = messageArticles(page).find((article) => article.classList.contains("message-user"));
+  assert.equal(knowledgeQuestion.children.some((child) => child.classList.contains("citation-status")), false);
+  assert.deepEqual(stateHistory(page), ordinaryHistory);
+  assert.equal(page.storage.getItem(STORE_KEY) && JSON.parse(page.storage.getItem(STORE_KEY)).conversations[0].messages.length, 2);
+
+  const answerA = messageArticles(page).find((article) => descendants(article, "source-citation").length > 0);
+  assert.ok(answerA);
+  assert.match(bodyText(answerA), /17 minutes \[1\]/);
+  const sourceA = descendants(answerA, "source-detail")[0];
+  assert.match(sourceA.textContent, /甲组\/交接\.md/);
+  assert.match(sourceA.textContent, /lines 3–3/);
+  assert.equal(sourceA.children[1].textContent, unsafeExcerpt);
+
+  fileA.checked = false;
+  fileA.dispatch("change");
+  const fileB = knowledgeFileCheckbox(page, "handoff-b");
+  fileB.checked = true;
+  fileB.dispatch("change");
+  page.enqueue({ content: "The selected files do not contain evidence for that project.", metadata: { citation_status: "no_evidence", sources: [] } });
+  await submitInput(page, "What is the blue birch project's acceptance window?");
+  assert.deepEqual(page.chatRequests().at(-1).json.knowledge_file_ids, ["handoff-b"]);
+  const noEvidence = messageArticles(page).find((article) => bodyText(article).includes("do not contain evidence"));
+  assert.equal(descendants(noEvidence, "source-citation").length, 0);
+  assert.equal(noEvidence.children.some((child) => child.classList.contains("citation-status")), false);
+
+  page.enqueue({
+    content: "White oak's window is 29 minutes [1].",
+    metadata: {
+      citation_status: "verified",
+      sources: [{ id: 1, path: "乙组/交接.md", line_start: 5, line_end: 5, excerpt: "白栎项目的验收窗口为 29 分钟。" }],
+    },
+  });
+  await submitInput(page, "What is the white oak project's acceptance window?");
+  assert.deepEqual(page.chatRequests().at(-1).json.knowledge_file_ids, ["handoff-b"]);
+  assert.deepEqual(stateHistory(page), ordinaryHistory);
+  assert.equal(JSON.parse(page.storage.getItem(STORE_KEY)).conversations[0].messages.length, 2);
+  const answers = messageArticles(page).filter((article) => article.classList.contains("message-assistant"));
+  assert.ok(answers.some((article) => descendants(article, "source-detail").some((source) => source.textContent.includes("乙组/交接.md") && source.textContent.includes("lines 5–5"))));
+
+  page.elements["knowledge-mode"].checked = false;
+  page.elements["knowledge-mode"].dispatch("change");
+  assert.deepEqual(stateHistory(page), ordinaryHistory);
+  assert.equal(messageArticles(page).some((article) => bodyText(article).includes("29 minutes")), false);
+});
+
+test("knowledge mode requires a selected file and refuses unverified citation links", async () => {
+  const page = await readyPage({ knowledgeFiles: { enabled: true, files: [{ id: "a", path: "guide.md" }] } });
+  page.elements["knowledge-mode"].checked = true;
+  page.elements["knowledge-mode"].dispatch("change");
+  await submitInput(page, "Question without a selection");
+  assert.equal(page.chatRequests().length, 0);
+  assert.match(page.elements.notice.textContent, /select at least one/i);
+
+  knowledgeFileCheckbox(page, "a").checked = true;
+  knowledgeFileCheckbox(page, "a").dispatch("change");
+  page.enqueue({
+    content: "A claim with a forged source [9].",
+    metadata: {
+      citation_status: "verified",
+      sources: [{ id: 1, path: "guide.md", line_start: 1, line_end: 1, excerpt: "real evidence" }],
+    },
+  });
+  await submitInput(page, "Ask with a selected file");
+  const answer = messageArticles(page).find((article) => bodyText(article).includes("forged source"));
+  assert.ok(answer);
+  assert.equal(descendants(answer, "source-citation").length, 0);
+  assert.equal(answer.children.find((child) => child.classList.contains("message-body")).textContent, "A claim with a forged source [9].");
+  assert.match(answer.children.find((child) => child.classList.contains("citation-status")).textContent, /could not be verified/i);
+});
+
+test("knowledge answer with a valid marker and an unmarked fact stays wholly unlinked when the API marks it unverified", async () => {
+  const page = await readyPage({ knowledgeFiles: { enabled: true, files: [{ id: "a", path: "guide.md" }] } });
+  const file = knowledgeFileCheckbox(page, "a");
+  file.checked = true;
+  file.dispatch("change");
+  page.elements["knowledge-mode"].checked = true;
+  page.elements["knowledge-mode"].dispatch("change");
+
+  const answerText = "The acceptance window is 17 minutes [1]. The handoff deadline is 14:00.";
+  page.enqueue({
+    content: answerText,
+    metadata: { citation_status: "unverified", sources: [] },
+  });
+  await submitInput(page, "What are the handoff details?");
+
+  const answer = messageArticles(page).find((article) =>
+    article.classList.contains("message-assistant") && bodyText(article) === answerText);
+  assert.ok(answer);
+  assert.equal(descendants(answer, "source-citation").length, 0);
+  assert.equal(descendants(answer, "source-detail").length, 0);
+  const warning = answer.children.find((child) => child.classList.contains("citation-status"));
+  assert.ok(warning);
+  assert.match(warning.textContent, /could not be verified/i);
+});
+
+test("knowledge mode stays disabled when local files are unconfigured or unavailable", async () => {
+  const disabled = await readyPage();
+  assert.equal(disabled.elements["knowledge-mode"].disabled, true);
+  assert.match(disabled.elements["knowledge-status"].textContent, /not configured/i);
+
+  const unavailable = await readyPage({
+    knowledgeFiles: () => Promise.reject(new TypeError("offline")),
+  });
+  assert.equal(unavailable.elements["knowledge-mode"].disabled, true);
+  assert.match(unavailable.elements["knowledge-status"].textContent, /could not be loaded/i);
+});
 
 test("M15 status polling displays server busy state after delivery is stopped", async () => {
   const page = await readyPage();

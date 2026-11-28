@@ -3,6 +3,11 @@
 All notable changes to Oratrice are documented in this file. The project
 follows [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+- The bundled Web UI can answer a single question with GPT-OSS using selected
+  local text and Markdown files, with expandable file paths, lines, and excerpts.
+
 ## [0.3.1] - 2026-11-28
 
 - The bundled Web UI reads the public chat limits and delivery timeout from

@@ -102,6 +102,19 @@ button.secondary:hover:not(:disabled), button.secondary:focus-visible:not(:disab
 }
 
 .conversation-controls { margin-top: 20px; padding: 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); }
+.knowledge-controls { margin-top: 12px; padding: 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); }
+.knowledge-controls > label { display: flex; align-items: center; gap: 8px; font-weight: 650; }
+.knowledge-controls input[type="checkbox"] { accent-color: var(--accent-strong); }
+.knowledge-file-list { display: grid; gap: 6px; margin: 8px 0 0; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; }
+.knowledge-file-list legend { padding: 0 4px; color: var(--muted); font-size: .8rem; }
+.knowledge-file-option { display: flex; align-items: flex-start; gap: 8px; overflow-wrap: anywhere; font-size: .85rem; }
+.message-knowledge { border-color: rgba(199, 184, 255, .32); }
+.source-citation { display: inline-block; margin: 0 .12em; vertical-align: baseline; }
+.source-citation summary { color: var(--accent); cursor: pointer; font-size: .78em; font-weight: 700; }
+.source-detail { width: min(520px, 78vw); margin-top: 8px; padding: 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel-soft); white-space: normal; }
+.source-detail p { margin: 0 0 6px; overflow-wrap: anywhere; }
+.source-detail blockquote { margin: 0; color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; }
+.citation-status { display: block; margin-top: 6px; color: #f0c477; font-size: .78rem; }
 .history-preference label { display: flex; align-items: center; gap: 8px; font-size: .85rem; }
 .history-preference .hint { display: block; margin: 6px 0 10px; }
 .history-actions, .export-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; }

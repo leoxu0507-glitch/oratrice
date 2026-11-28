@@ -109,6 +109,9 @@ profile is local-only, with no implicit cloud fallback. Qwen-VL and cloud
 inference remain optional, separately unaccepted paths. OpenWebUI is external
 and is not installed or owned by Oratrice.
 
+To ask GPT-OSS about selected local Markdown or text files and see each cited
+file and line range, follow the [local knowledge setup](docs/architecture/API.md#local-knowledge).
+
 ### v0.3.0: M13-M15 conversation and status controls
 
 The v0.3.0 includes a visible UTF-8 context budget, incomplete-reply

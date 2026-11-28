@@ -65,6 +65,7 @@ class ConversationMessage(_StrictDTO):
 
 class ChatRequest(RouteRequest):
     history: list[ConversationMessage] | None = Field(default=None, strict=True)
+    knowledge_file_ids: list[StrictStr] | None = Field(default=None, strict=True, max_length=16)
     temperature: StrictFloat | None = None
     max_tokens: StrictInt | None = None
     top_p: StrictFloat | None = None

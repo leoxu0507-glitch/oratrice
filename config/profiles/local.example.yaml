@@ -3,6 +3,13 @@
 # Placeholder values are replaced as YAML data, never by raw text substitution.
 version: 1
 
+# Optional. Add to local.yaml after setup to enable file selection in /ui/.
+# knowledge_base:
+#   root: D:/Example/Oratrice-Notes
+#   files:
+#     - id: handoff
+#       path: Team/Handoff.md
+
 providers:
   gemma_router:
     id: provider.gemma_router

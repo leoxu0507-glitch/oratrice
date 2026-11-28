@@ -53,7 +53,7 @@ def test_web_ui_javascript_is_same_origin_and_has_no_unsafe_hooks():
     source = (WEB_ROOT / "app.js").read_text(encoding="utf-8")
 
     absolute_paths = set(re.findall(r"[\"'](/[^\"']*)[\"']", source))
-    assert absolute_paths == {"/status", "/chat", "/chat/stream", "/chat/config"}
+    assert absolute_paths == {"/status", "/chat", "/chat/stream", "/chat/config", "/knowledge/files"}
     assert "/route" not in source
 
     forbidden = (

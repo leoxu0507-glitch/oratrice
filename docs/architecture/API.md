@@ -8,6 +8,51 @@ not load models, start runtimes, open sockets, or construct providers.
 
 ## Endpoints
 
+### Local knowledge
+
+Add an optional `knowledge_base` section to `config/profiles/local.yaml` and restart Core:
+
+```yaml
+knowledge_base:
+  root: D:/Example/Oratrice-Notes
+  files:
+    - id: handoff
+      path: Team/Handoff.md
+    - id: checklist
+      path: Team/Checklist.txt
+```
+
+The root may be absolute or relative to the profile. File paths are relative
+to that root. Use UTF-8 Markdown or plain text. Keep the real configuration
+and documents local. In `/ui/`, enable local knowledge and choose the files
+for the next question. A file edit is picked up on the next question.
+
+`GET /knowledge/files` returns `{enabled, files}` with only `id` and relative
+`path` for each file. With no configuration it returns
+`{"enabled": false, "files": []}`.
+
+For one non-streaming question, send
+`{"message": "What is the inspection window?", "knowledge_file_ids": ["handoff"]}`
+to `POST /chat`. Knowledge chat accepts a text question, a nonempty file
+selection, optional empty history, and optional `max_tokens` within the
+profile limit. It uses the existing chat admission slot.
+
+Configure `route.default` for GPT-OSS under a local-only policy. Core checks
+the decision against that route, then sends evidence to the configured
+model's direct loopback llama.cpp endpoint. The routing model sees the
+question and routing hints. Evidence uses the same input byte budget as
+chat, including the instructions and framing. Core selects up to three
+keyword-matched excerpts. Questions using terms found in the files work best.
+
+Responses include `metadata.citation_status` and `metadata.sources`. Each
+cited source has an integer `id`, relative `path`, inclusive `line_start`
+and `line_end`, and `excerpt`. A `verified` answer has a valid citation for
+each sentence, list item, and clause separated by a comma or semicolon.
+Read the cited excerpts to check the claims.
+`no_evidence` and `unverified` carry an empty source list. Knowledge answers
+and excerpts stay on the active page and are excluded from ordinary history
+and exports. Knowledge requests to `/chat/stream` return 422.
+
 ### `POST /chat`
 
 Accepts a strict JSON DTO (`extra=forbid`) containing `message`, optional

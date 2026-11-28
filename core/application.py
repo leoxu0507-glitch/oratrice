@@ -15,14 +15,16 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from ipaddress import ip_address
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from core.configuration import Configuration, ConfigurationLoader, ConfigurationError
 from core.manager import ResourceManager
 from core.registry import ResourceRegistry
 from core.runtime_manager import RuntimeManager
-from core.ai_service import AIService, CoreFacade
+from core.ai_service import AIService, CoreFacade, GroundedChatTarget
 from providers.registry import ProviderRegistry, create_default_registry
 from router import GemmaRouterProvider, RouteDecision, StaticRouter
 from router.policy import RoutingPolicy
@@ -608,6 +610,58 @@ def _build_router(
     )
 
 
+def _grounded_target(
+    configuration: Configuration,
+    provider_registry: Any,
+    provider_values: Mapping[str, Mapping[str, Any]],
+    provider_instances: Mapping[str, Any] | None,
+) -> GroundedChatTarget | None:
+    if configuration.knowledge_base is None:
+        return None
+    route = configuration.routes.get("route.default")
+    model = configuration.models.get(route.model) if route and route.enabled else None
+    policy = configuration.policies.get(route.policy) if route else None
+    route_provider = configuration.providers.get(route.provider) if route else None
+    direct = configuration.providers.get(model.provider) if model else None
+    if not (
+        model and model.enabled and policy and policy.enabled and policy.require_local and not policy.allow_cloud
+        and route_provider and route_provider.enabled and route_provider.kind == "local"
+        and direct and direct.enabled and direct.kind == "local" and direct.base_url
+    ):
+        return None
+
+    options = provider_values[direct.id]
+    driver = options.get("driver") or direct.type
+    try:
+        endpoint = urlsplit(direct.base_url)
+        valid_endpoint = (
+            endpoint.scheme == "http" and ip_address(endpoint.hostname or "").is_loopback
+            and endpoint.port is not None and endpoint.username is None
+            and endpoint.path.rstrip("/") in {"", "/v1"} and not (endpoint.query or endpoint.fragment)
+        )
+    except ValueError:
+        return None
+    if not valid_endpoint or not provider_registry.has(driver) or provider_registry.get(driver).name != "llama_cpp":
+        return None
+    model_alias = model.get("alias")
+    if not isinstance(model_alias, str) or not model_alias:
+        return None
+
+    def make_provider():
+        instance = (provider_instances or {}).get(direct.id)
+        if instance is not None:
+            return instance
+        return provider_registry.create(driver, options, loopback_only=True)
+
+    return GroundedChatTarget(
+        route=RouteDecision(
+            model=_gateway_model_alias(configuration, model.id, route.provider, route),
+            provider=route.provider, reason="configured knowledge route",
+        ),
+        runtime_model=model.id, model=model_alias, provider=direct.id, make_provider=make_provider,
+    )
+
+
 @dataclass(slots=True)
 class Application:
     """All dependencies created by :func:`build_application`."""
@@ -718,6 +772,7 @@ def build_application(
             default_provider=getattr(getattr(router, "default", None), "provider", None),
             logger=logger,
             observability=observability,
+            grounded_target=_grounded_target(loaded, providers, provider_values, provider_instances),
         )
 
     # ``AIService`` is retained as an explicit compatibility object.  It

@@ -3,6 +3,12 @@
 # checks that a structural YAML schema cannot express.
 version: 1
 sections:
+  knowledge_base:
+    optional: true
+    required: [root, files]
+    fields:
+      root: relative-or-absolute-directory
+      files: list[{id, path}]
   models:
     required: [id, runtime]
     fields:
