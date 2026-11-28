@@ -1,8 +1,8 @@
 # Oratrice project working agreements
 
-This file records Oratrice-specific boundaries and release evidence. The
-canonical Windows checkout used by the launcher and validation records is
-`D:\AI\projects\Oratrice`.
+Start from the [module handoff](docs/MODULE-HANDOFF.md) and run commands from
+the current clone. Published tags identify the accepted source. Historical
+Windows validation records refer to the maintainer's `D:\AI\projects\Oratrice` checkout.
 
 ## Architecture and protected boundaries
 
@@ -35,7 +35,7 @@ canonical Windows checkout used by the launcher and validation records is
 
 ## Windows commands used by this project
 
-Run commands from `D:\AI\projects\Oratrice` unless a command says otherwise.
+Run commands from the repository root unless a command says otherwise.
 
 ```powershell
 py -3 -m venv .venv

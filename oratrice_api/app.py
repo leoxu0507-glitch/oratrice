@@ -33,7 +33,7 @@ from .contracts import (
     serialise_route_decision,
 )
 from .errors import error_payload, status_for_error, validation_payload
-from .conversation import MAX_CHAT_BODY_BYTES, MAX_REPLY_TOKENS, context_error
+from .conversation import ChatSettings, MAX_CHAT_BODY_BYTES, context_error, empty_response_error
 from .streaming import BoundedSSEStreamingResponse, StreamSession
 from .status import OperationStatusTracker, ReadinessCache, status_payload
 
@@ -499,6 +499,7 @@ def create_api(
     config_path: str | None = None,
     readiness_checker: ReadinessChecker | None = None,
     readiness_provider: Any = None,
+    chat_settings: ChatSettings | Mapping[str, Any] | None = None,
 ) -> FastAPI:
     """Create the Oratrice API without constructing an application.
 
@@ -515,6 +516,7 @@ def create_api(
     state: dict[str, Any] = {
         "application": application,
         "owned": False,
+        "chat_settings": ChatSettings.from_mapping(chat_settings),
         # A single admission slot protects one API worker from building an
         # unbounded queue of blocking model calls.  Chat and route share the
         # slot because both may consume the Gemma/router resource.  The lock
@@ -535,6 +537,11 @@ def create_api(
             state["owned"] = True
         api.state.application = state["application"]
         try:
+            if chat_settings is None:
+                configuration = getattr(state["application"], "configuration", None)
+                defaults = getattr(configuration, "defaults", {})
+                settings = defaults.get("chat") if isinstance(defaults, Mapping) else None
+                state["chat_settings"] = ChatSettings.from_mapping(settings)
             yield
         finally:
             if state["owned"] and state["application"] is not None:
@@ -656,9 +663,17 @@ def create_api(
 
         return readiness_cache.sample(checker_value, probe)
 
+    @api.get("/chat/config")
+    def chat_config():
+        return JSONResponse(
+            content=state["chat_settings"].public_config(),
+            headers={"Cache-Control": "no-store"},
+        )
+
     @api.post("/chat")
     def chat(payload: ChatRequest, request: Request):
-        limit_error = context_error(payload)
+        settings = state["chat_settings"]
+        limit_error = context_error(payload, settings)
         if limit_error is not None:
             return JSONResponse(status_code=422, content=limit_error)
         request_id = str(uuid4())
@@ -670,7 +685,7 @@ def create_api(
             facade = _facade(application_value)
             values = payload.model_dump(exclude_none=True)
             if payload.history is not None and payload.max_tokens is None:
-                values["max_tokens"] = MAX_REPLY_TOKENS
+                values["max_tokens"] = settings.max_reply_tokens
             model = values.pop("model", None)
             message = values.pop("message")
             try:
@@ -685,7 +700,17 @@ def create_api(
                 # TestClient.
                 admission.mark_failed()
                 return JSONResponse(status_code=500, content=error_payload(exc))
-            return serialise_chat_response(response)
+            safe_response = serialise_chat_response(response)
+            content = safe_response.get("content")
+            if not isinstance(content, str) or not content.strip():
+                admission.mark_failed()
+                return JSONResponse(
+                    status_code=502,
+                    content={"error": empty_response_error(
+                        safe_response.get("finish_reason"), request_id=request_id
+                    )},
+                )
+            return safe_response
         except Exception:
             admission.mark_failed()
             raise
@@ -700,13 +725,14 @@ def create_api(
     async def stream_chat(payload: ChatRequest, request: Request):
         """Stream safe text deltas while one worker owns the provider iterator."""
 
-        limit_error = context_error(payload)
+        settings = state["chat_settings"]
+        limit_error = context_error(payload, settings)
         if limit_error is not None:
             return JSONResponse(status_code=422, content=limit_error)
-        if payload.max_tokens is not None and not 1 <= payload.max_tokens <= MAX_REPLY_TOKENS:
+        if payload.max_tokens is not None and not 1 <= payload.max_tokens <= settings.max_reply_tokens:
             return JSONResponse(status_code=422, content={"error": {
                 "code": "invalid_stream_request",
-                "message": f"Streaming max_tokens must be between 1 and {MAX_REPLY_TOKENS}.",
+                "message": f"Streaming max_tokens must be between 1 and {settings.max_reply_tokens}.",
             }})
 
         request_id = str(uuid4())
@@ -726,7 +752,7 @@ def create_api(
                     "request_id": request_id,
                 }})
             values = payload.model_dump(exclude_none=True)
-            values["max_tokens"] = payload.max_tokens or MAX_REPLY_TOKENS
+            values["max_tokens"] = payload.max_tokens or settings.max_reply_tokens
             model = values.pop("model", None)
             message = values.pop("message")
             session = StreamSession(
@@ -737,6 +763,7 @@ def create_api(
                 message,
                 values,
                 status_token=admission.current_token(),
+                delivery_seconds=settings.request_timeout_seconds,
             )
             session.start()
         except Exception as exc:

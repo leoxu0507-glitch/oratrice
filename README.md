@@ -2,7 +2,7 @@
 
 [![Portable checks](https://github.com/leoxu0507-glitch/oratrice/actions/workflows/ci.yml/badge.svg)](https://github.com/leoxu0507-glitch/oratrice/actions/workflows/ci.yml)
 ![Python 3.13](https://img.shields.io/badge/Python-3.13-3776AB?logo=python&logoColor=white)
-![Status](https://img.shields.io/badge/status-v0.3%20local%20text%20accepted-brightgreen)
+[![Release](https://img.shields.io/github/v/release/leoxu0507-glitch/oratrice)](https://github.com/leoxu0507-glitch/oratrice/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 Oratrice is a local-first, provider-neutral core for a personal AI assistant.
@@ -52,6 +52,18 @@ providers. Policy validation enforces configured capabilities and explicit
 cloud opt-in.
 
 ## Current status
+
+**v0.3.1** improves delivery of long local answers. The Web client reads the
+active profile's reply budget, preserves the draft on an empty answer, and
+lets the user retry. The default reply limit is 256 tokens. An opt-in profile
+allows 4096 for hosts that can run the larger context.
+See the [release notes and setup](docs/releases/v0.3.1.md).
+
+Starting work on one module? The [module handoff](docs/MODULE-HANDOFF.md)
+maps each area to its source, contracts, and first test. It works from a fresh
+clone without access to past chats or a maintainer's local files.
+
+### Previous local acceptance
 
 [v0.3.0](https://github.com/leoxu0507-glitch/oratrice/releases/tag/v0.3.0) includes
 conversation controls, optional streaming, and the independent status companion.
@@ -116,8 +128,8 @@ page-only chat and export remain available if saving fails. The interface
 reports quota, corruption, and cross-tab conflicts without silently evicting
 conversations or overwriting another tab's edits.
 
-Stored history does not enlarge the model context. The existing 12-prior-message,
-1536-unit input budget and 256-token reply cap remain in force. An archive
+Stored history does not enlarge the model context. The default profile allows
+12 prior messages, 1536 input units and 256 reply tokens. An archive
 over those limits opens for reading/export; start a new conversation to chat.
 No model Memory, automatic summary, cloud storage, or transcript import is added.
 See the [browser data contract](docs/architecture/API.md) for exact limits and
@@ -256,6 +268,7 @@ GET  http://127.0.0.1:8000/live
 GET  http://127.0.0.1:8000/ready
 GET  http://127.0.0.1:8000/health
 GET  http://127.0.0.1:8000/status
+GET  http://127.0.0.1:8000/chat/config
 POST http://127.0.0.1:8000/chat
 POST http://127.0.0.1:8000/chat/stream
 POST http://127.0.0.1:8000/route

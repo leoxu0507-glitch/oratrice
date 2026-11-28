@@ -137,6 +137,7 @@ def configure_local(
     gpt_gpu_layers: int | str = "auto",
     threads: int = 16,
     prompt_cache_mib: int = 0,
+    extended_replies: bool = False,
     project_root: str | Path = PROJECT_ROOT,
 ) -> tuple[Path, Path]:
     """Write a generated local profile and gateway configuration.
@@ -156,6 +157,10 @@ def configure_local(
 
     if isinstance(ctx_size, bool) or not isinstance(ctx_size, int) or ctx_size <= 0:
         raise ValueError("--ctx-size must be a positive integer")
+    if type(extended_replies) is not bool:
+        raise ValueError("extended_replies must be a boolean")
+    if extended_replies and ctx_size < 8192:
+        raise ValueError("--extended-replies requires --ctx-size of at least 8192")
     valid_gpu_layers = gpt_gpu_layers == "auto" or (
         isinstance(gpt_gpu_layers, int)
         and not isinstance(gpt_gpu_layers, bool)
@@ -204,6 +209,26 @@ def configure_local(
     }
     profile_output = _replace_placeholders(profile_template, replacements)
 
+    if extended_replies:
+        # A coordinated local delivery reserve, not a model-quality preset.
+        # Keep input/history bounds stable; reasoning shares the reply budget.
+        profile_output["defaults"]["chat"] = {
+            "max_history_messages": 12,
+            "max_context_bytes": 1536,
+            "max_reply_tokens": 4096,
+            "request_timeout_seconds": 600,
+        }
+        for name in ("gpt_oss", "gemma_router", "litellm_gateway"):
+            profile_output["providers"][name]["timeout"] = 600
+        profile_output["runtimes"]["gpt_oss"]["args"].extend([
+            "--n-predict", "4096", "--no-mmap", "--no-context-shift",
+            "--chat-template-kwargs", '{"reasoning_effort":"medium"}',
+        ])
+        profile_output["runtimes"]["gemma_router"]["args"].extend(["--n-predict", "512", "--no-context-shift"])
+        for model in gateway_template["model_list"]:
+            model["litellm_params"]["timeout"] = 600
+        gateway_template.setdefault("litellm_settings", {})["num_retries"] = 0
+
     profile_text = _dump_yaml(profile_output)
     gateway_text = _dump_yaml(gateway_template)
 
@@ -241,6 +266,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--core-python", help="Existing Core Python executable; defaults to .venv/Scripts/python.exe")
     parser.add_argument("--gateway-exe", help="Existing LiteLLM executable; defaults to .gateway-venv/Scripts/litellm.exe")
     parser.add_argument("--ctx-size", type=_positive_int, default=2048, help="Context size for both llama-server processes (default: 2048)")
+    parser.add_argument("--extended-replies", action="store_true", help="Reserve 4096 reply tokens with medium reasoning and 600s waits; requires --ctx-size 8192 or greater")
     parser.add_argument(
         "--gpt-gpu-layers",
         type=_gpu_layers,
@@ -273,6 +299,7 @@ def main(argv: list[str] | None = None) -> int:
             gpt_gpu_layers=args.gpt_gpu_layers,
             threads=args.threads,
             prompt_cache_mib=args.prompt_cache_mib,
+            extended_replies=args.extended_replies,
         )
     except (OSError, ValueError) as exc:
         parser.error(str(exc))

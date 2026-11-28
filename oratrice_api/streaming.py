@@ -25,6 +25,7 @@ from core.errors import (
     CoreValidationError,
 )
 from fastapi.responses import Response
+from .conversation import empty_response_error
 
 
 MAX_QUEUED_EVENTS = 8
@@ -194,6 +195,7 @@ class StreamSession:
             total_bytes = 0
             provider_events = 0
             delta_events = 0
+            has_visible_text = False
             finish_reason: str | None = None
             while True:
                 try:
@@ -209,6 +211,8 @@ class StreamSession:
                 reason = getattr(chunk, "finish_reason", None)
                 if isinstance(reason, str) and len(reason) <= 64:
                     finish_reason = reason
+                if text.strip():
+                    has_visible_text = True
                 if self._cancel_delivery.is_set():
                     continue
                 text_bytes = len(text.encode("utf-8"))
@@ -225,7 +229,14 @@ class StreamSession:
                     delta_events += 1
 
             if not self._cancel_delivery.is_set():
-                terminal = {"event": "complete", "data": {"finish_reason": finish_reason}}
+                if has_visible_text:
+                    terminal = {"event": "complete", "data": {"finish_reason": finish_reason}}
+                else:
+                    self._mark_operation_failed()
+                    terminal = {"event": "error", "data": {
+                        "error": empty_response_error(finish_reason, request_id=self.request_id),
+                        "work_may_continue": False,
+                    }}
         except Exception as error:
             self._mark_operation_failed()
             terminal = {"event": "error", "data": {

@@ -3,6 +3,18 @@
 All notable changes to Oratrice are documented in this file. The project
 follows [Semantic Versioning](https://semver.org/).
 
+## [0.3.1] - 2026-11-28
+
+- The bundled Web UI reads the public chat limits and delivery timeout from
+  `GET /chat/config`. The API validates bounded chats against the active profile.
+- Empty ordinary and streamed completions return a specific error. The client
+  keeps the draft for an explicit retry. A visible reply that reached its
+  token limit remains available as a partial answer.
+- Windows configuration supports an opt-in 4096-token reply allowance for
+  larger local contexts. See the [setup and validation record](docs/releases/v0.3.1.md).
+- A [module handoff](docs/MODULE-HANDOFF.md) lists the entry points and
+  regression tests for contributors working from a clean checkout.
+
 ## [0.3.0] - 2026-11-03
 
 ### Release scope
