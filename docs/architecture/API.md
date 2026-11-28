@@ -42,10 +42,11 @@ has the same legacy meaning. Structured single-message content remains valid.
 
 When `history` is supplied, even as `[]`, the following limits apply:
 
-- At most 12 prior messages (six complete pairs).
-- At most 1536 budget units: the UTF-8 content byte count of all prior messages
+- By default, at most 12 prior messages (six complete pairs).
+- By default, at most 1536 budget units: the UTF-8 content byte count of all prior messages
   and the current message, plus 32 units per message for framing.
-- `max_tokens` defaults to 256 and must be between 1 and 256.
+- An omitted `max_tokens` uses the profile's reply limit. Explicit values must
+  be between 1 and that limit, which defaults to 256.
 
 These conservative defaults suit the small-context deployment starting point.
 They bound application requests, not exact model tokenization or measured
@@ -68,11 +69,24 @@ acquire this slot. Run one Uvicorn worker for the local single-model profile;
 multiple workers or API instances have independent admission slots. This
 limits model execution, not transport-level request buffering under a flood.
 
+An empty or whitespace-only final answer returns HTTP 502. The error code is
+`empty_truncated` when the finish reason is `length` and `empty_response`
+otherwise. A nonblank answer with finish reason `length` stays visible.
+
+### `GET /chat/config`
+
+Returns the active public chat limits with `Cache-Control: no-store`. The
+default response is shown below. The browser reads these values on page load.
+
+```json
+{"max_history_messages":12,"max_context_bytes":1536,"message_overhead_bytes":32,"max_reply_tokens":256,"request_timeout_ms":120000}
+```
+
 ### `POST /chat/stream`
 
 This additive endpoint accepts the same strict DTO as `/chat`. History and
-context limits are unchanged; streaming always defaults to 256 reply tokens
-and rejects values outside 1-256, including legacy single-message requests.
+context limits follow the active profile. Streaming uses the configured reply
+limit as its default and maximum, including for legacy single-message requests.
 The request-body limit is 65536 bytes. A malformed, oversized, or busy request
 returns the usual JSON error before streaming begins. A facade without a
 stream operation returns HTTP 501 with `stream_unsupported`. A selected
@@ -101,7 +115,9 @@ Each API instance has one model-operation slot shared by `/chat`, `/route`,
 and `/chat/stream`. Stream setup, routing, iterator reads, and close all run
 on one worker. The API buffers at most eight events, each frame is at most
 16 KiB, assembled text is at most 64 KiB, and at most 4096 SSE events are
-delivered. Delivery has a 120-second deadline. Queue waits and ASGI sends
+delivered. The delivery deadline defaults to 120 seconds and follows the
+active chat settings. An empty stream ends with the same error codes as an
+empty ordinary reply. Queue waits and ASGI sends
 are bounded at five seconds, with a short best-effort terminal send if the
 client is already stalled. Health requests do not acquire the slot.
 
@@ -264,9 +280,7 @@ its full history read-only for chat. The user can export it or start a new
 conversation; the UI does not trim the archived record to make it fit. Browser
 retention does not change the API contract or make Core, Router, or API stateful. Each
 `/chat` request still supplies its own history and is subject to the limits
-above: at most 12 prior messages, 1536 total budget units (UTF-8 content bytes
-across prior and current messages plus 32 framing units per message), and a 256-token reply cap
-when history is supplied.
+returned by `GET /chat/config` when history is supplied.
 
 Sending disables duplicate submission and reset. Failures preserve the draft
 and do not commit a turn. Empty responses count as failures. Busy, unavailable,

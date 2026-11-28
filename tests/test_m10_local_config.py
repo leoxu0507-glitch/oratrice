@@ -400,3 +400,50 @@ def test_cli_rejects_invalid_gpu_layer_values_without_outputs(tmp_path, monkeypa
             raise AssertionError(f"invalid GPU layer argument was accepted: {value!r}")
         assert not profile_path.exists()
         assert not gateway_path.exists()
+
+
+def test_extended_replies_coordinate_runtime_api_and_gateway_budgets(tmp_path, monkeypatch):
+    monkeypatch.setenv("ORATRICE_LITELLM_MASTER_KEY", "offline-test-master-key")
+    root = tmp_path / "project"
+    _copy_templates(root)
+    files = _external_files(tmp_path / "external")
+    profile_path, gateway_path = configure_local(**files, project_root=root,
+        ctx_size=8192, extended_replies=True)
+    profile = yaml.safe_load(profile_path.read_text(encoding="utf-8"))
+    gateway = yaml.safe_load(gateway_path.read_text(encoding="utf-8"))
+    assert profile["defaults"]["chat"] == {
+        "max_history_messages": 12, "max_context_bytes": 1536,
+        "max_reply_tokens": 4096, "request_timeout_seconds": 600}
+    for name in ("gpt_oss", "gemma_router", "litellm_gateway"):
+        assert profile["providers"][name]["timeout"] == 600
+    for name, cap in (("gpt_oss", "4096"), ("gemma_router", "512")):
+        args = profile["runtimes"][name]["args"]
+        assert args[args.index("--ctx-size") + 1] == "8192"
+        assert args[args.index("--n-predict") + 1] == cap
+    args = profile["runtimes"]["gpt_oss"]["args"]
+    import json
+    assert json.loads(args[args.index("--chat-template-kwargs") + 1]) == {"reasoning_effort": "medium"}
+    assert "--no-mmap" in args
+    assert all(m["litellm_params"]["timeout"] == 600 for m in gateway["model_list"])
+    assert gateway["litellm_settings"]["num_retries"] == 0
+    configuration = ConfigurationLoader(profile_path).load()
+    assert LaunchPlan.from_configuration(configuration).targets
+
+
+def test_extended_replies_requires_context_reserve_without_writing_files(tmp_path):
+    import pytest
+    root = tmp_path / "project"
+    _copy_templates(root)
+    files = _external_files(tmp_path / "external")
+    for value in (True, "yes"):
+        with pytest.raises(ValueError):
+            configure_local(**files, project_root=root, extended_replies=value)
+    assert not (root / "config/profiles/local.yaml").exists()
+    assert not (root / "config/gateway.local.yaml").exists()
+
+
+def test_extended_replies_cli_is_explicit():
+    from scripts.configure_local import _parser
+    args = _parser().parse_args(["--llama-server", "server", "--gpt-model", "model",
+        "--router-model", "router", "--ctx-size", "8192", "--extended-replies"])
+    assert args.extended_replies is True and args.ctx_size == 8192

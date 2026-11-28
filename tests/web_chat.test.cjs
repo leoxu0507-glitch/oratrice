@@ -17,7 +17,14 @@ const DATA_SOURCE = fs.readFileSync(path.join(__dirname, "..", "frontends", "web
 const STORE_SOURCE = fs.readFileSync(path.join(__dirname, "..", "frontends", "web", "conversation-store.js"), "utf8");
 const STREAM_CLIENT_SOURCE = fs.readFileSync(path.join(__dirname, "..", "frontends", "web", "stream-client.js"), "utf8");
 const CHAT_TIMEOUT_MS = 120_000;
-const ALLOWED_ENDPOINTS = new Set(["/status", "/chat", "/chat/stream"]);
+const DEFAULT_CHAT_CONFIG = Object.freeze({
+  max_history_messages: 12,
+  max_context_bytes: 1536,
+  message_overhead_bytes: 32,
+  max_reply_tokens: 256,
+  request_timeout_ms: CHAT_TIMEOUT_MS,
+});
+const ALLOWED_ENDPOINTS = new Set(["/status", "/chat/config", "/chat", "/chat/stream"]);
 
 class FakeElement {
   constructor(tagName = "div") {
@@ -195,6 +202,7 @@ function makeLocks() {
   } };
 }
 function makePage(options = {}) {
+  const chatConfig = options.chatConfig || DEFAULT_CHAT_CONFIG;
   const elements = {
     "chat-form": new FakeElement("form"),
     "message-input": new FakeElement("textarea"),
@@ -212,6 +220,7 @@ function makePage(options = {}) {
     elements[id] = new FakeElement(id === "saved-conversations" ? "select" : "div");
   }
   elements.conversation.append(elements["empty-state"]);
+  elements["message-input"].maxLength = 1536;
   elements["stream-replies"].checked = false;
   elements["stop-button"].hidden = true;
   elements["stop-button"].disabled = true;
@@ -247,6 +256,7 @@ function makePage(options = {}) {
   const chatOutcomes = [];
   const streamOutcomes = [];
   const statusOutcomes = [];
+  const configOutcomes = [...(options.configOutcomes || [])];
   const requests = [];
 
   function fetchFake(url, options = {}) {
@@ -264,6 +274,11 @@ function makePage(options = {}) {
       const outcome = statusOutcomes.shift();
       if (typeof outcome === "function") return outcome(request);
       return Promise.resolve(outcome ?? makeResponse(statusPayload()));
+    }
+    if (request.url === "/chat/config") {
+      const outcome = configOutcomes.shift();
+      if (typeof outcome === "function") return outcome(request);
+      return Promise.resolve(outcome ?? makeResponse(chatConfig));
     }
     if (request.url === "/chat/stream") {
       const outcome = streamOutcomes.shift();
@@ -324,6 +339,7 @@ function makePage(options = {}) {
     },
     enqueueStream(outcome) { streamOutcomes.push(outcome); },
     enqueueStatus(outcome) { statusOutcomes.push(outcome); },
+    enqueueConfig(outcome) { configOutcomes.push(outcome); },
     runTimer(delay) {
       const match = [...timers.entries()].find(([, timer]) => timer.delay === delay);
       assert.ok(match, `expected a scheduled timer with delay ${delay}`);
@@ -338,6 +354,9 @@ function makePage(options = {}) {
     },
     statusRequests() {
       return requests.filter((request) => request.url === "/status");
+    },
+    configRequests() {
+      return requests.filter((request) => request.url === "/chat/config");
     },
   };
 }
@@ -502,7 +521,7 @@ test("M15 status probe timeout is bounded and reported Offline", async () => {
   assert.equal(page.elements["status-label"].textContent, "Core unavailable");
 });
 
-test("sends code follow-up with only complete successful pairs and the fixed reply budget", async () => {
+test("sends code follow-up with only complete successful pairs and the configured reply budget", async () => {
   const page = await readyPage();
   const firstMessage = "Explain `add(a, b)`: return a + b";
   const firstAnswer = "The function returns the sum of its two arguments.";
@@ -561,6 +580,137 @@ test("failed and empty replies preserve the draft and never enter the next reque
     { role: "user", content: "Try the same question again" },
     { role: "assistant", content: "Recovered answer" },
   ]);
+});
+
+test("Q6 reads chat limits from Core and applies its reply and timeout settings", async () => {
+  const q6Config = {
+    max_history_messages: 14,
+    max_context_bytes: 4096,
+    message_overhead_bytes: 32,
+    max_reply_tokens: 3072,
+    request_timeout_ms: 600_000,
+  };
+  const page = await readyPage({ chatConfig: q6Config });
+  assert.equal(page.configRequests().length, 1);
+  assert.equal(page.configRequests()[0].method, "GET");
+  assert.equal(page.elements["message-input"].maxLength, 4064);
+  assert.match(page.elements["context-budget"].textContent, /32 \/ 4096 bytes; 0 \/ 14 prior messages/);
+
+  const chatResponse = deferred();
+  page.enqueue(() => chatResponse.promise);
+  const chat = submitInput(page, "Use the configured reply budget");
+  await settle();
+  assert.equal(page.chatRequests()[0].json.max_tokens, 3072);
+  assert.ok([...page.timers.values()].some((timer) => timer.delay === 600_000));
+  chatResponse.resolve(makeResponse({ content: "Configured reply" }));
+  await chat;
+
+  page.elements["stream-replies"].checked = true;
+  page.enqueueStream((request) => streamingResponse(request));
+  const streamed = submitInput(page, "Use the configured stream deadline");
+  await settle();
+  const streamRequest = page.streamRequests()[0];
+  assert.equal(streamRequest.json.max_tokens, 3072);
+  assert.ok([...page.timers.values()].some((timer) => timer.delay === 600_000));
+  streamRequest.streamController.enqueue(sseEvent("start", {
+    version: 1, request_id: "q6-configured-timeout", cancellation: "stop_wait_only",
+  }));
+  streamRequest.streamController.enqueue(sseEvent("delta", { text: "Configured stream reply" }));
+  streamRequest.streamController.enqueue(sseEvent("complete", { finish_reason: "stop" }));
+  streamRequest.streamController.close();
+  await streamed;
+
+  page.elements["stream-replies"].checked = false;
+  page.elements["new-conversation-button"].click();
+  assert.equal(page.elements["message-input"].maxLength, 4064);
+  for (let turn = 0; turn < 8; turn += 1) {
+    page.enqueue({ content: "answer " + turn });
+    await submitInput(page, "question " + turn);
+  }
+  assert.equal(page.chatRequests().length, 9);
+  assert.equal(page.chatRequests()[8].json.history.length, 14);
+  assert.equal(page.chatRequests()[8].json.max_tokens, 3072);
+  assert.match(page.elements["context-budget"].textContent, /16 \/ 14 prior messages/);
+});
+
+test("malformed or unavailable chat limits preserve drafts and retry on the next send", async () => {
+  const malformed = { ...DEFAULT_CHAT_CONFIG, message_overhead_bytes: 31 };
+  const page = await readyPage({ configOutcomes: [makeResponse(malformed)] });
+  assert.equal(page.configRequests().length, 1);
+  assert.equal(page.chatRequests().length, 0);
+  assert.equal(page.elements["message-input"].maxLength, 1536);
+  assert.match(page.elements["context-budget"].textContent, /unavailable/i);
+  assert.match(page.elements.notice.textContent, /could not be loaded or validated/i);
+
+  page.enqueue({ content: "Recovered after loading limits" });
+  await submitInput(page, "Keep this draft while limits load");
+  assert.equal(page.configRequests().length, 2);
+  assert.equal(page.chatRequests().length, 1);
+  assert.equal(page.chatRequests()[0].json.message, "Keep this draft while limits load");
+  assert.equal(page.chatRequests()[0].json.max_tokens, DEFAULT_CHAT_CONFIG.max_reply_tokens);
+  assert.deepEqual(stateHistory(page).map((item) => item.content), ["Keep this draft while limits load", "Recovered after loading limits"]);
+});
+
+test("unavailable chat limits keep the draft and recover on the next send", async () => {
+  const page = await readyPage({
+    configOutcomes: [() => Promise.reject(new TypeError("Core unavailable"))],
+  });
+  assert.equal(page.configRequests().length, 1);
+  assert.equal(page.chatRequests().length, 0);
+  assert.match(page.elements["context-budget"].textContent, /limits are unavailable/i);
+  assert.match(page.elements.notice.textContent, /could not be loaded or validated/i);
+
+  page.enqueue({ content: "Recovered reply" });
+  await submitInput(page, "Retry after the limits return");
+  assert.equal(page.configRequests().length, 2);
+  assert.equal(page.chatRequests().length, 1);
+  assert.equal(page.chatRequests()[0].json.message, "Retry after the limits return");
+  assert.deepEqual(stateHistory(page).map((item) => item.content), ["Retry after the limits return", "Recovered reply"]);
+});
+
+test("Q6 empty API failures preserve drafts, distinguish length exhaustion, and do not retry", async () => {
+  for (const [code, notice] of [
+    ["empty_truncated", /length limit without displayable text.*reply budget/i],
+    ["empty_response", /no displayable text.*draft is still here/i],
+  ]) {
+    const page = await readyPage();
+    page.enqueue(() => Promise.resolve(makeResponse({ error: { code, message: "safe error" } }, 502)));
+    await submitInput(page, "Keep my question");
+    assert.match(page.elements.notice.textContent, notice);
+    assert.equal(page.elements["message-input"].value, "Keep my question");
+    assert.equal(page.elements["message-input"].disabled, false);
+    assert.equal(page.chatRequests().length, 1);
+    assert.deepEqual(stateHistory(page), []);
+
+    page.enqueue({ content: "Recovered", finish_reason: "stop" });
+    await submitInput(page, "Keep my question");
+    assert.equal(page.chatRequests().length, 2);
+    assert.deepEqual(page.chatRequests()[1].json.history, []);
+  }
+});
+
+test("Q6 empty streamed failures keep whitespace partials out of the page and saved history", async () => {
+  for (const code of ["empty_response", "empty_truncated"]) {
+    const page = await readyPage();
+    await toggleSaving(page, true);
+    page.elements["stream-replies"].checked = true;
+    page.enqueueStream((request) => streamingResponse(request, [
+      ["start", { version: 1, request_id: "q6-empty", cancellation: "stop_wait_only" }],
+      ["delta", { text: " \t\n" }],
+      ["error", {
+        error: { code, message: "safe error", request_id: "q6-empty" },
+        work_may_continue: false,
+      }],
+    ]));
+    await submitInput(page, "Keep the streamed question");
+    assert.match(page.elements.notice.textContent, code === "empty_truncated" ? /length limit.*reply budget/i : /no displayable text/i);
+    assert.equal(page.elements["message-input"].value, "Keep the streamed question");
+    assert.equal(page.elements["message-input"].disabled, false);
+    assert.equal(page.streamRequests().length, 1);
+    assert.equal(messageArticles(page).length, 0);
+    assert.deepEqual(stateHistory(page), []);
+    assert.equal(JSON.parse(page.storage.getItem(STORE_KEY)).conversations.length, 0);
+  }
 });
 
 test("busy, network, and timeout outcomes have distinct notices and restore controls", async () => {
@@ -800,7 +950,7 @@ test("late response after a persisted-page reset cannot overwrite a newer reques
   assert.equal(messageArticles(page).some((article) => bodyText(article) === "current answer"), true);
 });
 
-test("untrusted messages render as text and fetch stays on the three same-origin endpoints", async () => {
+test("untrusted messages render as text and fetch stays on same-origin status, config, and chat endpoints", async () => {
   const page = await readyPage();
   const userText = '<img src=x onerror="alert(1)">';
   const assistantText = "<script>not markup</script>";

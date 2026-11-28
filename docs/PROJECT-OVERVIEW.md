@@ -4,6 +4,10 @@ This document summarizes the M1-M16 delivery history, current architecture,
 and accepted limitations. Test counts refer only to recorded validation runs;
 live model evidence and offline pytest results are intentionally kept separate.
 
+For subsequent accepted changes, use the [changelog](../CHANGELOG.md).
+The [module handoff](MODULE-HANDOFF.md) lists source entry points and tests
+for starting a new task from a fresh clone.
+
 ## Product vision
 
 Oratrice is a local-first, provider-neutral personal AI core. It gives desktop,

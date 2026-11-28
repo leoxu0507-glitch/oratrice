@@ -28,8 +28,9 @@ belong in explicit manual validation procedures.
 - Do not add memory, tools, agents, voice, or autonomous behavior as incidental
   changes to infrastructure work.
 
-See `AGENTS.md`, `docs/architecture/`, and `docs/adr/` before changing a public
-contract or dependency direction.
+Before changing a public contract or dependency direction, read the
+[working agreements](AGENTS.md) and [architecture decisions](docs/architecture/).
+The [module handoff](docs/MODULE-HANDOFF.md) maps each area to its first test.
 
 ## Pull requests
 

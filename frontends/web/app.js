@@ -1,17 +1,13 @@
 const ENDPOINTS = Object.freeze({
   status: "/status",
+  config: "/chat/config",
   chat: "/chat",
   stream: "/chat/stream",
 });
 
-const MAX_HISTORY_MESSAGES = 12;
-const MAX_CONTEXT_BYTES = 1536;
-const MESSAGE_OVERHEAD_BYTES = 32;
-const MAX_REPLY_TOKENS = 256;
-const MAX_CONVERSATION_PAIRS = (MAX_HISTORY_MESSAGES / 2) + 1;
-
 const STATUS_REQUEST_TIMEOUT_MS = 4_000;
-const CHAT_REQUEST_TIMEOUT_MS = 120_000;
+const CHAT_CONFIG_REQUEST_TIMEOUT_MS = STATUS_REQUEST_TIMEOUT_MS;
+const CHAT_INPUT_FALLBACK_LENGTH = 1_536;
 const STATUS_INITIAL_DELAY_MS = 3_000;
 const STATUS_MAX_DELAY_MS = 30_000;
 const STATUS_ACTIVE_DELAY_MS = 2_500;
@@ -54,6 +50,10 @@ const downloadUrls = new Set();
 
 
 let chatHistory = [];
+let chatLimits = null;
+let chatLimitsRequest = null;
+let chatConfigSubmissionPending = false;
+let chatLimitsUnavailable = false;
 let activeChatController = null;
 let activeStatusController = null;
 let statusTimer = null;
@@ -88,6 +88,12 @@ function apiErrorCode(payload) {
 function chatErrorMessage(error) {
   const code = apiErrorCode(error.payload);
 
+  if (error.kind === "empty_truncated" || code === "empty_truncated") {
+    return "The reply reached its length limit without displayable text. Your draft is still here; shorten your request or increase the configured reply budget.";
+  }
+  if (error.kind === "empty_response" || code === "empty_response") {
+    return "No displayable text was returned as a final answer. Your draft is still here; you can send it again. If this persists, check the model service.";
+  }
   if (error.kind === "incomplete") {
     return "The stream ended before the reply was complete. Your draft is still here; partial text is excluded from history and exports. Model work may continue.";
   }
@@ -259,28 +265,101 @@ function responseText(payload) {
   return "";
 }
 
+function validChatLimits(limits) {
+  if (!limits || typeof limits !== "object" || Array.isArray(limits)) return false;
+  const keys = Object.keys(limits).sort();
+  const expectedKeys = [
+    "max_context_bytes",
+    "max_history_messages",
+    "max_reply_tokens",
+    "message_overhead_bytes",
+    "request_timeout_ms",
+  ];
+  if (keys.length !== expectedKeys.length || keys.some((key, index) => key !== expectedKeys[index])) return false;
+  return Number.isInteger(limits.max_history_messages) && limits.max_history_messages >= 1 && limits.max_history_messages <= 100
+    && Number.isInteger(limits.max_context_bytes) && limits.max_context_bytes >= 1 && limits.max_context_bytes <= 32_768
+    && limits.message_overhead_bytes === 32
+    && Number.isInteger(limits.max_reply_tokens) && limits.max_reply_tokens >= 1 && limits.max_reply_tokens <= 8_192
+    && Number.isInteger(limits.request_timeout_ms) && limits.request_timeout_ms >= 1_000 && limits.request_timeout_ms <= 1_800_000;
+}
+
+function currentHistoryExceedsLimits() {
+  return Boolean(chatLimits && (
+    chatHistory.length > chatLimits.max_history_messages
+    || contextSizeBytes(chatHistory, "") >= chatLimits.max_context_bytes
+  ));
+}
+
 function contextSizeBytes(history = chatHistory, currentMessage = "") {
+  if (!chatLimits) throw new Error("Chat limits have not been loaded.");
   let total = 0;
   for (const item of history) {
-    total += utf8Encoder.encode(item.content).length + MESSAGE_OVERHEAD_BYTES;
+    total += utf8Encoder.encode(item.content).length + chatLimits.message_overhead_bytes;
   }
-  total += utf8Encoder.encode(currentMessage).length + MESSAGE_OVERHEAD_BYTES;
+  total += utf8Encoder.encode(currentMessage).length + chatLimits.message_overhead_bytes;
   return total;
 }
 
+function loadChatLimits() {
+  if (chatLimits) return Promise.resolve(chatLimits);
+  if (chatLimitsRequest) return chatLimitsRequest;
+
+  chatLimitsRequest = (async () => {
+    try {
+      const limits = await requestJson(ENDPOINTS.config, {}, CHAT_CONFIG_REQUEST_TIMEOUT_MS);
+      if (!validChatLimits(limits)) {
+        const error = new Error("Oratrice returned invalid chat limits.");
+        error.kind = "invalid_config";
+        throw error;
+      }
+
+      const recovering = chatLimitsUnavailable;
+      chatLimits = limits;
+      chatLimitsUnavailable = false;
+      setComposerState();
+      if (currentHistoryExceedsLimits()) {
+        setNotice("This saved conversation exceeds the current context limit. Export it or start a new conversation to continue.", "notice-limit");
+      } else if (recovering) {
+        setNotice("");
+      }
+      return chatLimits;
+    } catch (error) {
+      chatLimitsUnavailable = true;
+      setNotice("Current chat limits could not be loaded or validated. Check Oratrice Core and send again.", "notice-error");
+      setComposerState();
+      throw error;
+    } finally {
+      chatLimitsRequest = null;
+    }
+  })();
+
+  return chatLimitsRequest;
+}
+
 function setComposerState() {
-  const atPairLimit = chatHistory.length > MAX_HISTORY_MESSAGES;
-  const noContextRoom = !atPairLimit && contextSizeBytes(chatHistory, "") >= MAX_CONTEXT_BYTES;
-  const draftTooLarge = contextSizeBytes(chatHistory, input.value) > MAX_CONTEXT_BYTES;
-  input.disabled = chatInFlight || pageUnloading || atPairLimit || noContextRoom || storageBusy;
+  const hasLimits = chatLimits !== null;
+  const atPairLimit = hasLimits && chatHistory.length > chatLimits.max_history_messages;
+  const noContextRoom = hasLimits && !atPairLimit && contextSizeBytes(chatHistory, "") >= chatLimits.max_context_bytes;
+  const draftTooLarge = hasLimits && contextSizeBytes(chatHistory, input.value) > chatLimits.max_context_bytes;
+  const configPending = chatConfigSubmissionPending;
+  input.maxLength = hasLimits
+    ? Math.max(0, chatLimits.max_context_bytes - contextSizeBytes(chatHistory, ""))
+    : CHAT_INPUT_FALLBACK_LENGTH;
+  input.disabled = chatInFlight || configPending || pageUnloading || atPairLimit || noContextRoom || storageBusy;
   sendButton.disabled = input.disabled || draftTooLarge;
-  newConversationButton.disabled = chatInFlight || pageUnloading || storageBusy;
+  newConversationButton.disabled = chatInFlight || configPending || pageUnloading || storageBusy;
   conversation.setAttribute("aria-busy", chatInFlight ? "true" : "false");
-  const used = contextSizeBytes(chatHistory, input.value);
-  budgetStatus.textContent = "Next request budget: " + used + " / " + MAX_CONTEXT_BYTES +
-    " units; " + chatHistory.length + " / " + MAX_HISTORY_MESSAGES + " prior messages";
+  if (hasLimits) {
+    const used = contextSizeBytes(chatHistory, input.value);
+    budgetStatus.textContent = "Next request budget: " + used + " / " + chatLimits.max_context_bytes +
+      " bytes; " + chatHistory.length + " / " + chatLimits.max_history_messages + " prior messages";
+  } else {
+    budgetStatus.textContent = chatLimitsUnavailable
+      ? "Chat limits are unavailable. Send a message to retry loading them."
+      : "Loading chat limits.";
+  }
   budgetStatus.className = "budget-status" + (draftTooLarge || atPairLimit ? " budget-exceeded" : "");
-  const locked = chatInFlight || pageUnloading || storageBusy;
+  const locked = chatInFlight || configPending || pageUnloading || storageBusy;
   saveToggle.disabled = locked || !storageReady;
   streamToggle.disabled = locked;
   stopButton.hidden = !chatInFlight || !streamingActive;
@@ -354,10 +433,12 @@ function showRecord(record) {
   conversation.replaceChildren(emptyState);
   for (const item of activeRecord.messages) appendMessage(item.role, item.content, false, item.finish_reason);
   input.value = "";
-  const overBudget = chatHistory.length > MAX_HISTORY_MESSAGES || contextSizeBytes(chatHistory, "") >= MAX_CONTEXT_BYTES;
-  setNotice(overBudget
-    ? "This saved conversation exceeds the current context limit. Export it or start a new conversation to continue."
-    : "Saved conversation opened. Nothing is sent to the model until you send a message.", "notice-limit");
+  const overBudget = currentHistoryExceedsLimits();
+  if (chatLimits) {
+    setNotice(overBudget
+      ? "This saved conversation exceeds the current context limit. Export it or start a new conversation to continue."
+      : "Saved conversation opened. Nothing is sent to the model until you send a message.", "notice-limit");
+  }
   setComposerState();
 }
 
@@ -490,10 +571,10 @@ async function sendMessage(message, history = chatHistory) {
     body: JSON.stringify({
       message,
       history: priorMessages,
-      max_tokens: MAX_REPLY_TOKENS,
+      max_tokens: chatLimits.max_reply_tokens,
     }),
     signal: controller.signal,
-  }, CHAT_REQUEST_TIMEOUT_MS);
+  }, chatLimits.request_timeout_ms);
 
   return {
     content: responseText(payload),
@@ -512,25 +593,13 @@ function sendStreamingMessage(message, history, signal, onEvent) {
   return streamClient.streamChat(ENDPOINTS.stream, {
     message,
     history: priorMessages,
-    max_tokens: MAX_REPLY_TOKENS,
-  }, { signal, onEvent, fetch: globalThis.fetch });
+    max_tokens: chatLimits.max_reply_tokens,
+  }, { signal, onEvent, fetch: globalThis.fetch, limits: { timeoutMs: chatLimits.request_timeout_ms } });
 }
 
 async function submit(event) {
   event.preventDefault();
-  if (chatInFlight || pageUnloading || storageBusy) return false;
-
-  if (chatHistory.length > MAX_HISTORY_MESSAGES) {
-    setNotice("This conversation has reached its limit. Start a new conversation to continue.", "notice-error");
-    newConversationButton.focus();
-    return false;
-  }
-
-  if (contextSizeBytes(chatHistory, "") >= MAX_CONTEXT_BYTES) {
-    setNotice("There is no context space for another message. Start a new conversation to continue.", "notice-limit");
-    newConversationButton.focus();
-    return false;
-  }
+  if (chatInFlight || chatConfigSubmissionPending || pageUnloading || storageBusy) return false;
 
   const message = input.value;
   if (!message.trim()) {
@@ -539,7 +608,32 @@ async function submit(event) {
     return false;
   }
 
-  if (contextSizeBytes(chatHistory, message) > MAX_CONTEXT_BYTES) {
+  if (!chatLimits) {
+    chatConfigSubmissionPending = true;
+    setComposerState();
+    try {
+      await loadChatLimits();
+    } catch {
+      return false;
+    } finally {
+      chatConfigSubmissionPending = false;
+      setComposerState();
+    }
+  }
+
+  if (chatHistory.length > chatLimits.max_history_messages) {
+    setNotice("This conversation has reached its limit. Start a new conversation to continue.", "notice-error");
+    newConversationButton.focus();
+    return false;
+  }
+
+  if (contextSizeBytes(chatHistory, "") >= chatLimits.max_context_bytes) {
+    setNotice("There is no context space for another message. Start a new conversation to continue.", "notice-limit");
+    newConversationButton.focus();
+    return false;
+  }
+
+  if (contextSizeBytes(chatHistory, message) > chatLimits.max_context_bytes) {
     setNotice("This message and conversation exceed the context limit. Shorten your message or start a new conversation.", "notice-error");
     input.focus();
     return false;
@@ -612,9 +706,10 @@ async function submit(event) {
     unsavedChanges = true;
     input.value = "";
     await persistCurrent();
-    if (chatHistory.length > MAX_HISTORY_MESSAGES) {
-      setNotice("You have reached the limit of " + MAX_CONVERSATION_PAIRS + " exchanges. Start a new conversation to continue.", "notice-limit");
-    } else if (contextSizeBytes(chatHistory, "") >= MAX_CONTEXT_BYTES) {
+    if (chatHistory.length > chatLimits.max_history_messages) {
+      const maxConversationPairs = Math.floor(chatLimits.max_history_messages / 2) + 1;
+      setNotice("You have reached the limit of " + maxConversationPairs + " exchanges. Start a new conversation to continue.", "notice-limit");
+    } else if (contextSizeBytes(chatHistory, "") >= chatLimits.max_context_bytes) {
       setNotice("There is no context space for another message. Start a new conversation to continue.", "notice-limit");
     } else {
       setNotice("");
@@ -626,7 +721,7 @@ async function submit(event) {
     return true;
   } catch (error) {
     if (requestId !== chatSequence || pageUnloading) return false;
-    if (streamedArticle && streamedText.length > 0) {
+    if (streamedArticle && streamedText.trim().length > 0) {
       pendingMessage.classList.remove("message-pending");
       markPartialMessage(streamedArticle);
     } else {
@@ -638,10 +733,6 @@ async function submit(event) {
       setNotice(
         chatStopRequested
           ? "Reply display stopped. The model may continue working, and Oratrice may stay busy until it finishes. Partial text is excluded from future context and exports."
-          : error.kind === "empty_truncated"
-          ? "The reply reached its length limit without displayable text. Your draft is still here; try a shorter request."
-          : error.kind === "empty_response"
-          ? "Oratrice returned no displayable text. Your draft is still here; try again."
           : chatErrorMessage(error),
         "notice-error"
       );
@@ -909,7 +1000,13 @@ window.addEventListener("pageshow", (event) => {
   checkStatus();
 });
 
+async function initializePage() {
+  try { await loadChatLimits(); }
+  catch { /* The notice and composer state keep chat limits visibly unavailable. */ }
+  await initializeHistory();
+}
+
 setComposerState();
 setStatus("starting", "Starting");
-initializeHistory();
+initializePage();
 checkStatus();
