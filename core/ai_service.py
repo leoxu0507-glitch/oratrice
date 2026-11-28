@@ -15,6 +15,7 @@ composition root and are never imported here.
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator, Mapping
+from dataclasses import dataclass
 import inspect
 import warnings
 from typing import Any, Callable
@@ -40,6 +41,15 @@ from providers.base import (
     normalize_content,
 )
 from router import RouteDecision, RouterRequest, StaticRouter, coerce_request
+
+
+@dataclass(frozen=True)
+class GroundedChatTarget:
+    route: RouteDecision
+    runtime_model: str
+    model: str
+    provider: str
+    make_provider: Callable[[], Any]
 
 
 def _new_request_id(factory: Callable[[], str] | None = None) -> str:
@@ -237,6 +247,7 @@ class CoreFacade:
         default_provider: str | None = None,
         logger: Any = None,
         observability: Any = None,
+        grounded_target: GroundedChatTarget | None = None,
     ) -> None:
         self.manager = manager
         self.runtime_manager = getattr(manager, "runtime_manager", manager)
@@ -250,6 +261,7 @@ class CoreFacade:
         self.request_id_factory = request_id_factory
         self.default_model = default_model
         self.default_provider = default_provider
+        self.grounded_target = grounded_target
         # ``logger`` is injectable for embedding/tests.  ``observability`` is
         # accepted as a descriptive alias for callers that inject a logger
         # bundle from the composition root.
@@ -783,20 +795,44 @@ class CoreFacade:
             **values,
         )
 
-    def chat(self, model_id: str | None = None, message: str | None = None, **kwargs: Any) -> ChatResponse:
+    def chat(
+        self, model_id: str | None = None, message: str | None = None, *,
+        grounding: tuple[ChatMessage, ...] | None = None, **kwargs: Any,
+    ) -> ChatResponse:
         model_id, message, kwargs = self._request_args(model_id, message, kwargs)
         request_id = _new_request_id(self.request_id_factory)
         self._log("info", "core.request.start", request_id=request_id, operation="chat", model=model_id or self.default_model)
         with request_context(request_id):
             provider_id: str | None = None
             try:
+                target = self.grounded_target if grounding is not None else None
+                if grounding is not None:
+                    if target is None:
+                        raise CoreConfigurationError(
+                            "The local knowledge model is unavailable.",
+                            request_id=request_id, code="knowledge_model_unavailable",
+                        )
+                    model_id = target.route.model
+                    kwargs["provider"] = target.route.provider
                 request = self._router_request(model_id or self.default_model, message, kwargs)
                 decision = self._route(request, request_id)
-                provider_id = decision.provider
+                if target is not None and (decision.model, decision.provider) != (
+                    target.route.model, target.route.provider
+                ):
+                    raise CoreConfigurationError(
+                        "The route did not select the configured local knowledge model.",
+                        request_id=request_id, code="knowledge_model_unavailable",
+                    )
+                provider_id = target.provider if target is not None else decision.provider
                 self._log("debug", "core.request.routed", request_id=request_id, operation="chat", model=decision.model, provider=provider_id)
-                self._ensure_runtime(decision.model or model_id, request_id)
-                provider = self._provider(provider_id, request_id)
-                chat_request = self._chat_request(decision.model or model_id or "default", message, kwargs, stream=False)
+                if target is None:
+                    self._ensure_runtime(decision.model or model_id, request_id)
+                    provider = self._provider(provider_id, request_id)
+                    chat_request = self._chat_request(decision.model or model_id or "default", message, kwargs, stream=False)
+                else:
+                    self._ensure_runtime(target.runtime_model, request_id)
+                    provider = target.make_provider()
+                    chat_request = ChatRequest(model=target.model, messages=grounding, max_tokens=kwargs.get("max_tokens"))
                 result = _call_legacy_or_canonical(getattr(provider, "chat"), chat_request)
                 response = _response(result, request=chat_request, provider_id=provider_id)
                 if response.request_id is None:
@@ -817,14 +853,16 @@ class CoreFacade:
                 raise
             except ProviderError as exc:
                 wrapped = CoreProviderError(
-                    str(exc), request_id=request_id, provider=provider_id, cause=exc,
-                    details=getattr(exc, "details", None), operation="chat",
+                    str(exc) if grounding is None else "The local knowledge model could not answer.",
+                    request_id=request_id, provider=provider_id, cause=exc,
+                    details=getattr(exc, "details", None) if grounding is None else None, operation="chat",
                 )
                 self._log("error", "core.request.failed", request_id=request_id, operation="chat", provider=provider_id, error_code=wrapped.code, error_type=type(wrapped).__name__)
                 raise wrapped from exc
             except Exception as exc:
                 wrapped = CoreProviderError(
-                    f"provider {provider_id!r} chat failed: {exc}",
+                    f"provider {provider_id!r} chat failed: {exc}" if grounding is None else
+                    "The local knowledge model could not answer.",
                     request_id=request_id,
                     provider=provider_id,
                     cause=exc,

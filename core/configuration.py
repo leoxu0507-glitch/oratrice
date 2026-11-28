@@ -21,6 +21,8 @@ from typing import Any, Mapping, MutableMapping
 
 import yaml
 
+from core.knowledge import KnowledgeBase
+
 
 class ConfigurationError(ValueError):
     """Raised when a configuration file is missing, malformed, or inconsistent."""
@@ -343,6 +345,7 @@ class Configuration:
     policies: Mapping[str, PolicyConfig] = field(default_factory=dict)
     defaults: Mapping[str, Any] = field(default_factory=dict)
     legacy_resources: Mapping[str, Any] = field(default_factory=dict)
+    knowledge_base: KnowledgeBase | None = field(default=None, repr=False)
 
     @property
     def path(self) -> Path:
@@ -447,6 +450,7 @@ def _parse_new_config(raw: Mapping[str, Any], *, source: Path) -> Configuration:
         "policies",
         "defaults",
         "metadata",
+        "knowledge_base",
     }
     unknown = set(raw) - allowed_top_level
     if unknown:
@@ -612,6 +616,12 @@ def _parse_new_config(raw: Mapping[str, Any], *, source: Path) -> Configuration:
     if not isinstance(defaults, Mapping):
         raise _error("defaults must be a mapping", source=source)
     defaults = _resolve_path_like_metadata(defaults, source_dir=source_dir, source=source, key="defaults")
+    knowledge_base = None
+    if raw.get("knowledge_base") is not None:
+        try:
+            knowledge_base = KnowledgeBase.from_mapping(raw["knowledge_base"], config_dir=source_dir)
+        except ValueError as exc:
+            raise _error("invalid knowledge_base configuration", source=source) from exc
     return Configuration(
         source_path=source,
         version=version,
@@ -621,6 +631,7 @@ def _parse_new_config(raw: Mapping[str, Any], *, source: Path) -> Configuration:
         routes=routes,
         policies=policies,
         defaults=defaults,
+        knowledge_base=knowledge_base,
     )
 
 

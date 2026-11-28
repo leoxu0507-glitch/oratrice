@@ -44,6 +44,14 @@
         <p id="storage-status" class="storage-status" role="status">Page-only mode. Saving is off.</p>
       </section>
 
+      <section class="knowledge-controls" aria-label="Local knowledge base">
+        <label><input id="knowledge-mode" type="checkbox" disabled> Answer from selected local files</label>
+        <p id="knowledge-status" class="storage-status" role="status">Checking local knowledge files.</p>
+        <fieldset id="knowledge-file-list" class="knowledge-file-list" disabled>
+          <legend>Select files for this question</legend>
+        </fieldset>
+      </section>
+
       <section id="conversation" class="conversation" aria-label="Conversation" aria-live="polite" aria-busy="false">
         <div id="empty-state" class="empty-state">
           <p class="empty-mark" aria-hidden="true">✦</p>

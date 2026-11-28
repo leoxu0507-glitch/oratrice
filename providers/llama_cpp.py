@@ -63,6 +63,7 @@ class LlamaCppProvider(BaseProvider):
         api_key: str | None = None,
         timeout: float = 120.0,
         session: Any = None,
+        loopback_only: bool = False,
         **kwargs: Any,
     ) -> None:
         super().__init__(
@@ -75,6 +76,7 @@ class LlamaCppProvider(BaseProvider):
         # ``requests`` itself is a session-like object.  A fake can be injected
         # here in tests without changing provider code or making network calls.
         self.session = session or requests
+        self.loopback_only = loopback_only
 
     def capabilities(self) -> ProviderCapabilities:
         return ProviderCapabilities(
@@ -122,6 +124,12 @@ class LlamaCppProvider(BaseProvider):
 
     def _check_response(self, response: Any, *, operation: str) -> None:
         status_code = self._status_code(response)
+        if self.loopback_only and status_code is not None and 300 <= status_code < 400:
+            raise ProviderResponseError(
+                "local llama.cpp endpoint redirected the request",
+                provider=self.provider_id,
+                status_code=status_code,
+            )
         try:
             raise_for_status = getattr(response, "raise_for_status", None)
             if callable(raise_for_status):
@@ -153,6 +161,10 @@ class LlamaCppProvider(BaseProvider):
     def _request(self, method: str, url: str, *, operation: str, **kwargs: Any) -> Any:
         method_name = method.lower()
         try:
+            if self.loopback_only:
+                with requests.Session() as direct:
+                    direct.trust_env = False
+                    return direct.request(method, url, allow_redirects=False, **kwargs)
             sender = getattr(self.session, method_name)
             return sender(url, **kwargs)
         except (requests.exceptions.Timeout, TimeoutError) as exc:

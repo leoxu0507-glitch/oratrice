@@ -22,7 +22,7 @@ from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from core.application import build_application
-from core.errors import CoreConfigurationError, CoreError
+from core.errors import CoreConfigurationError, CoreError, CoreValidationError
 
 from .contracts import (
     ChatRequest,
@@ -34,6 +34,7 @@ from .contracts import (
 )
 from .errors import error_payload, status_for_error, validation_payload
 from .conversation import ChatSettings, MAX_CHAT_BODY_BYTES, context_error, empty_response_error
+from .knowledge import answer_from_knowledge
 from .streaming import BoundedSSEStreamingResponse, StreamSession
 from .status import OperationStatusTracker, ReadinessCache, status_payload
 
@@ -670,10 +671,24 @@ def create_api(
             headers={"Cache-Control": "no-store"},
         )
 
+    @api.get("/knowledge/files")
+    def knowledge_files(request: Request):
+        application_value = _application_from_request(request)
+        configuration = getattr(application_value, "configuration", None)
+        knowledge = getattr(configuration, "knowledge_base", None)
+        return JSONResponse(
+            content={
+                "enabled": knowledge is not None,
+                "files": [{"id": item.id, "path": item.path} for item in knowledge.files] if knowledge else [],
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
     @api.post("/chat")
     def chat(payload: ChatRequest, request: Request):
         settings = state["chat_settings"]
-        limit_error = context_error(payload, settings)
+        uses_knowledge = "knowledge_file_ids" in payload.model_fields_set
+        limit_error = None if uses_knowledge else context_error(payload, settings)
         if limit_error is not None:
             return JSONResponse(status_code=422, content=limit_error)
         request_id = str(uuid4())
@@ -683,13 +698,19 @@ def create_api(
         try:
             application_value = _application_from_request(request)
             facade = _facade(application_value)
-            values = payload.model_dump(exclude_none=True)
-            if payload.history is not None and payload.max_tokens is None:
-                values["max_tokens"] = settings.max_reply_tokens
-            model = values.pop("model", None)
-            message = values.pop("message")
             try:
-                response = facade.chat(model_id=model, message=message, **values)
+                if uses_knowledge:
+                    configuration = getattr(application_value, "configuration", None)
+                    knowledge = getattr(configuration, "knowledge_base", None)
+                    safe_response = answer_from_knowledge(payload, knowledge, facade, settings, request_id)
+                else:
+                    values = payload.model_dump(exclude_none=True)
+                    if payload.history is not None and payload.max_tokens is None:
+                        values["max_tokens"] = settings.max_reply_tokens
+                    model = values.pop("model", None)
+                    message = values.pop("message")
+                    response = facade.chat(model_id=model, message=message, **values)
+                    safe_response = serialise_chat_response(response)
             except CoreError:
                 raise
             except Exception as exc:
@@ -700,7 +721,6 @@ def create_api(
                 # TestClient.
                 admission.mark_failed()
                 return JSONResponse(status_code=500, content=error_payload(exc))
-            safe_response = serialise_chat_response(response)
             content = safe_response.get("content")
             if not isinstance(content, str) or not content.strip():
                 admission.mark_failed()
@@ -724,6 +744,12 @@ def create_api(
     @api.post("/chat/stream")
     async def stream_chat(payload: ChatRequest, request: Request):
         """Stream safe text deltas while one worker owns the provider iterator."""
+
+        if "knowledge_file_ids" in payload.model_fields_set:
+            raise CoreValidationError(
+                "Local knowledge answers are available on /chat.",
+                code="knowledge_stream_unsupported",
+            )
 
         settings = state["chat_settings"]
         limit_error = context_error(payload, settings)

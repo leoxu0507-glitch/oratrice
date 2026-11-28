@@ -1,6 +1,7 @@
 const ENDPOINTS = Object.freeze({
   status: "/status",
   config: "/chat/config",
+  knowledgeFiles: "/knowledge/files",
   chat: "/chat",
   stream: "/chat/stream",
 });
@@ -27,6 +28,9 @@ const conversationStoreAPI = globalThis.OratriceConversationStore;
 const budgetStatus = document.getElementById("context-budget");
 const saveToggle = document.getElementById("save-conversations");
 const streamToggle = document.getElementById("stream-replies");
+const knowledgeToggle = document.getElementById("knowledge-mode");
+const knowledgeStatus = document.getElementById("knowledge-status");
+const knowledgeFileList = document.getElementById("knowledge-file-list");
 const stopButton = document.getElementById("stop-button");
 const savedSelect = document.getElementById("saved-conversations");
 const openSavedButton = document.getElementById("open-conversation");
@@ -54,6 +58,9 @@ let chatLimits = null;
 let chatLimitsRequest = null;
 let chatConfigSubmissionPending = false;
 let chatLimitsUnavailable = false;
+let knowledgeFiles = [];
+let selectedKnowledgeFileIds = [];
+let knowledgeEnabled = false;
 let activeChatController = null;
 let activeStatusController = null;
 let statusTimer = null;
@@ -88,6 +95,24 @@ function apiErrorCode(payload) {
 function chatErrorMessage(error) {
   const code = apiErrorCode(error.payload);
 
+  if (code === "knowledge_invalid_files") {
+    return "The selected local files are no longer available. Refresh the page and select them again.";
+  }
+  if (code === "knowledge_file_unavailable") {
+    return "A selected local file could not be read. Check the local knowledge file configuration.";
+  }
+  if (code === "knowledge_no_passages") {
+    return "No relevant text was found in the selected files.";
+  }
+  if (code === "knowledge_context_limit") {
+    return "The relevant file passages do not fit the configured context budget.";
+  }
+  if (code === "knowledge_model_unavailable" || code === "knowledge_disabled") {
+    return "The configured local model is unavailable. Check the model service and routing configuration.";
+  }
+  if (code === "knowledge_invalid_request") {
+    return "The local-file question could not be accepted. Choose files and send one question without conversation history.";
+  }
   if (error.kind === "empty_truncated" || code === "empty_truncated") {
     return "The reply reached its length limit without displayable text. Your draft is still here; shorten your request or increase the configured reply budget.";
   }
@@ -205,23 +230,87 @@ async function requestJson(url, options = {}, timeoutMs = STATUS_REQUEST_TIMEOUT
   }
 }
 
-function appendMessage(role, text, pending = false, finishReason = null) {
+function verifiedSourceMap(text, metadata) {
+  if (!metadata || metadata.citation_status !== "verified" || !Array.isArray(metadata.sources)) {
+    return null;
+  }
+  if (metadata.sources.length > 16) return null;
+  const sources = new Map();
+  for (const source of metadata.sources) {
+    if (!source || !Number.isSafeInteger(source.id) || source.id < 1
+        || sources.has(source.id) || typeof source.path !== "string" || !source.path
+        || source.path.length > 1024 || !Number.isSafeInteger(source.line_start)
+        || !Number.isSafeInteger(source.line_end) || source.line_start < 1
+        || source.line_end < source.line_start || typeof source.excerpt !== "string"
+        || source.excerpt.length > 16_384) return null;
+    sources.set(source.id, source);
+  }
+  const citedIds = [...text.matchAll(/\[(\d+)\]/g)].map((match) => Number(match[1]));
+  if (!citedIds.length || citedIds.some((id) => !sources.has(id))) return null;
+  return sources;
+}
+
+function addCitedAnswer(body, text, sources) {
+  const expression = /\[(\d+)\]/g;
+  let previousIndex = 0;
+  for (const match of text.matchAll(expression)) {
+    const prefix = text.slice(previousIndex, match.index);
+    if (prefix) {
+      const segment = document.createElement("span");
+      segment.textContent = prefix;
+      body.append(segment);
+    }
+    const source = sources.get(Number(match[1]));
+    const citation = document.createElement("details");
+    citation.className = "source-citation";
+    const summary = document.createElement("summary");
+    summary.textContent = match[0];
+    const detail = document.createElement("div");
+    detail.className = "source-detail";
+    const location = document.createElement("p");
+    location.textContent = source.path + " · lines " + source.line_start + "–" + source.line_end;
+    const excerpt = document.createElement("blockquote");
+    excerpt.textContent = source.excerpt;
+    detail.append(location, excerpt);
+    citation.append(summary, detail);
+    body.append(citation);
+    previousIndex = match.index + match[0].length;
+  }
+  const suffix = text.slice(previousIndex);
+  if (suffix) {
+    const segment = document.createElement("span");
+    segment.textContent = suffix;
+    body.append(segment);
+  }
+}
+
+function appendMessage(role, text, pending = false, finishReason = null, knowledgeMetadata = null, isKnowledge = false) {
   emptyState.hidden = true;
   const article = document.createElement("article");
-  article.className = "message message-" + role + (pending ? " message-pending" : "");
+  article.className = "message message-" + role + (pending ? " message-pending" : "")
+    + (isKnowledge ? " message-knowledge" : "");
   article.setAttribute("aria-label", role === "user" ? "Your message" : "Oratrice response");
 
   const label = document.createElement("span");
   label.className = "message-label";
-  label.textContent = role === "user" ? "You" : "Oratrice";
+  label.textContent = role === "user" ? "You" : (isKnowledge ? "Oratrice · selected files" : "Oratrice");
 
-  const body = document.createElement("p");
+  const body = document.createElement("div");
   body.className = "message-body";
-  body.textContent = text;
+  const sources = isKnowledge ? verifiedSourceMap(text, knowledgeMetadata) : null;
+  if (sources) addCitedAnswer(body, text, sources);
+  else body.textContent = text;
 
   article.append(label, body);
   article._oratriceLabel = label;
   article._oratriceBody = body;
+  if (role === "assistant" && isKnowledge
+      && knowledgeMetadata?.citation_status !== "no_evidence" && !sources) {
+    const citationStatus = document.createElement("span");
+    citationStatus.className = "citation-status";
+    citationStatus.textContent = "Sources could not be verified. Check the selected files before relying on this answer.";
+    article.append(citationStatus);
+  }
   if (role === "assistant" && finishReason === "length") {
     const status = document.createElement("span");
     status.className = "message-status";
@@ -263,6 +352,78 @@ function responseText(payload) {
     return content.trim() ? content : "";
   }
   return "";
+}
+
+function setKnowledgeStatus(message, error = false) {
+  knowledgeStatus.textContent = message;
+  knowledgeStatus.className = "storage-status" + (error ? " storage-error" : "");
+}
+
+function validKnowledgeFiles(payload) {
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)
+      || typeof payload.enabled !== "boolean" || !Array.isArray(payload.files)
+      || payload.files.length > 128) return false;
+  const ids = new Set();
+  return payload.files.every((file) => {
+    if (!file || typeof file !== "object" || Array.isArray(file)
+        || typeof file.id !== "string" || !file.id.trim() || file.id.length > 128
+        || typeof file.path !== "string" || !file.path.trim() || file.path.length > 1024
+        || ids.has(file.id)) return false;
+    ids.add(file.id);
+    return true;
+  });
+}
+
+function renderKnowledgeFiles(payload) {
+  knowledgeFiles = payload.files.map((file) => ({ id: file.id, path: file.path }));
+  selectedKnowledgeFileIds = selectedKnowledgeFileIds.filter((id) => knowledgeFiles.some((file) => file.id === id));
+  knowledgeEnabled = payload.enabled && knowledgeFiles.length > 0;
+  knowledgeFileList.replaceChildren();
+  for (const file of knowledgeFiles) {
+    const label = document.createElement("label");
+    label.className = "knowledge-file-option";
+    label.textContent = file.path;
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.checked = selectedKnowledgeFileIds.includes(file.id);
+    checkbox.setAttribute("data-knowledge-file-id", file.id);
+    checkbox.addEventListener("change", () => {
+      if (checkbox.checked && !selectedKnowledgeFileIds.includes(file.id)) {
+        selectedKnowledgeFileIds.push(file.id);
+      } else if (!checkbox.checked) {
+        selectedKnowledgeFileIds = selectedKnowledgeFileIds.filter((id) => id !== file.id);
+      }
+      setComposerState();
+    });
+    label.append(checkbox);
+    knowledgeFileList.append(label);
+  }
+  knowledgeToggle.disabled = !knowledgeEnabled || chatInFlight;
+  knowledgeFileList.hidden = !knowledgeEnabled;
+  knowledgeFileList.disabled = !knowledgeEnabled;
+  if (!payload.enabled) setKnowledgeStatus("Local knowledge is not configured.");
+  else if (!knowledgeFiles.length) setKnowledgeStatus("No local knowledge files are configured.");
+  else setKnowledgeStatus("Choose one or more files for the next question.");
+  setComposerState();
+}
+
+async function loadKnowledgeFiles() {
+  try {
+    const payload = await requestJson(ENDPOINTS.knowledgeFiles, {}, CHAT_CONFIG_REQUEST_TIMEOUT_MS);
+    if (!validKnowledgeFiles(payload)) throw new Error("Invalid knowledge file list.");
+    renderKnowledgeFiles(payload);
+  } catch {
+    knowledgeFiles = [];
+    selectedKnowledgeFileIds = [];
+    knowledgeEnabled = false;
+    knowledgeToggle.checked = false;
+    knowledgeToggle.disabled = true;
+    knowledgeFileList.replaceChildren();
+    knowledgeFileList.hidden = true;
+    knowledgeFileList.disabled = true;
+    setKnowledgeStatus("Local knowledge files could not be loaded. Check Oratrice Core and refresh the page.", true);
+    setComposerState();
+  }
 }
 
 function validChatLimits(limits) {
@@ -338,21 +499,25 @@ function loadChatLimits() {
 
 function setComposerState() {
   const hasLimits = chatLimits !== null;
-  const atPairLimit = hasLimits && chatHistory.length > chatLimits.max_history_messages;
-  const noContextRoom = hasLimits && !atPairLimit && contextSizeBytes(chatHistory, "") >= chatLimits.max_context_bytes;
-  const draftTooLarge = hasLimits && contextSizeBytes(chatHistory, input.value) > chatLimits.max_context_bytes;
+  const usingKnowledge = knowledgeToggle.checked;
+  const requestHistory = usingKnowledge ? [] : chatHistory;
+  const atPairLimit = hasLimits && !usingKnowledge && chatHistory.length > chatLimits.max_history_messages;
+  const noContextRoom = hasLimits && !usingKnowledge && !atPairLimit
+    && contextSizeBytes(chatHistory, "") >= chatLimits.max_context_bytes;
+  const draftTooLarge = hasLimits && contextSizeBytes(requestHistory, input.value) > chatLimits.max_context_bytes;
   const configPending = chatConfigSubmissionPending;
   input.maxLength = hasLimits
-    ? Math.max(0, chatLimits.max_context_bytes - contextSizeBytes(chatHistory, ""))
+    ? Math.max(0, chatLimits.max_context_bytes - contextSizeBytes(requestHistory, ""))
     : CHAT_INPUT_FALLBACK_LENGTH;
   input.disabled = chatInFlight || configPending || pageUnloading || atPairLimit || noContextRoom || storageBusy;
-  sendButton.disabled = input.disabled || draftTooLarge;
+  sendButton.disabled = input.disabled || draftTooLarge
+    || (usingKnowledge && (!knowledgeEnabled || selectedKnowledgeFileIds.length === 0));
   newConversationButton.disabled = chatInFlight || configPending || pageUnloading || storageBusy;
   conversation.setAttribute("aria-busy", chatInFlight ? "true" : "false");
   if (hasLimits) {
-    const used = contextSizeBytes(chatHistory, input.value);
+    const used = contextSizeBytes(requestHistory, input.value);
     budgetStatus.textContent = "Next request budget: " + used + " / " + chatLimits.max_context_bytes +
-      " bytes; " + chatHistory.length + " / " + chatLimits.max_history_messages + " prior messages";
+      " bytes; " + (usingKnowledge ? "selected files" : chatHistory.length + " / " + chatLimits.max_history_messages + " prior messages");
   } else {
     budgetStatus.textContent = chatLimitsUnavailable
       ? "Chat limits are unavailable. Send a message to retry loading them."
@@ -360,15 +525,17 @@ function setComposerState() {
   }
   budgetStatus.className = "budget-status" + (draftTooLarge || atPairLimit ? " budget-exceeded" : "");
   const locked = chatInFlight || configPending || pageUnloading || storageBusy;
-  saveToggle.disabled = locked || !storageReady;
-  streamToggle.disabled = locked;
+  saveToggle.disabled = locked || !storageReady || usingKnowledge;
+  streamToggle.disabled = locked || usingKnowledge;
+  knowledgeToggle.disabled = locked || !knowledgeEnabled;
+  knowledgeFileList.disabled = locked || !knowledgeEnabled;
   stopButton.hidden = !chatInFlight || !streamingActive;
   stopButton.disabled = !chatInFlight || !streamingActive || chatStopRequested;
-  savedSelect.disabled = locked || savedState.conversations.length === 0;
-  openSavedButton.disabled = locked || !savedSelect.value;
-  deleteSavedButton.disabled = locked || !savedSelect.value;
-  clearSavedButton.disabled = locked || (!storageFault && !savedState.enabled && savedState.conversations.length === 0);
-  exportJsonButton.disabled = locked || activeRecord.messages.length === 0;
+  savedSelect.disabled = locked || usingKnowledge || savedState.conversations.length === 0;
+  openSavedButton.disabled = locked || usingKnowledge || !savedSelect.value;
+  deleteSavedButton.disabled = locked || usingKnowledge || !savedSelect.value;
+  clearSavedButton.disabled = locked || usingKnowledge || (!storageFault && !savedState.enabled && savedState.conversations.length === 0);
+  exportJsonButton.disabled = locked || usingKnowledge || activeRecord.messages.length === 0;
   exportMarkdownButton.disabled = exportJsonButton.disabled;
 }
 
@@ -558,27 +725,27 @@ function resetConversation(options = {}) {
   return true;
 }
 
-async function sendMessage(message, history = chatHistory) {
+async function sendMessage(message, history = chatHistory, knowledgeFileIds = null) {
   const controller = new AbortController();
   activeChatController = controller;
-  const priorMessages = history.map((item) => ({
-    role: item.role,
-    content: item.content,
-  }));
+  const body = Array.isArray(knowledgeFileIds)
+    ? { message, knowledge_file_ids: knowledgeFileIds }
+    : {
+      message,
+      history: history.map((item) => ({ role: item.role, content: item.content })),
+      max_tokens: chatLimits.max_reply_tokens,
+    };
 
   const payload = await requestJson(ENDPOINTS.chat, {
     method: "POST",
-    body: JSON.stringify({
-      message,
-      history: priorMessages,
-      max_tokens: chatLimits.max_reply_tokens,
-    }),
+    body: JSON.stringify(body),
     signal: controller.signal,
   }, chatLimits.request_timeout_ms);
 
   return {
     content: responseText(payload),
     finishReason: typeof payload?.finish_reason === "string" && payload.finish_reason.length <= 64 ? payload.finish_reason : null,
+    metadata: payload?.metadata && typeof payload.metadata === "object" ? payload.metadata : null,
   };
 }
 
@@ -597,14 +764,41 @@ function sendStreamingMessage(message, history, signal, onEvent) {
   }, { signal, onEvent, fetch: globalThis.fetch, limits: { timeoutMs: chatLimits.request_timeout_ms } });
 }
 
+function changeKnowledgeMode() {
+  if (knowledgeToggle.checked) {
+    streamToggle.checked = false;
+    conversation.replaceChildren(emptyState);
+    emptyState.hidden = false;
+    setNotice("Choose the local files that may be used for each question.", "notice-limit");
+  } else {
+    conversation.replaceChildren(emptyState);
+    for (const item of activeRecord.messages) {
+      appendMessage(item.role, item.content, false, item.finish_reason);
+    }
+    emptyState.hidden = activeRecord.messages.length > 0;
+    setNotice("");
+  }
+  setComposerState();
+}
+
 async function submit(event) {
   event.preventDefault();
   if (chatInFlight || chatConfigSubmissionPending || pageUnloading || storageBusy) return false;
 
   const message = input.value;
+  const usingKnowledge = knowledgeToggle.checked;
   if (!message.trim()) {
     setNotice("Enter a message before sending.", "notice-error");
     input.focus();
+    return false;
+  }
+
+  if (usingKnowledge && !knowledgeEnabled) {
+    setNotice("Local knowledge files are unavailable. Check Oratrice Core and refresh the page.", "notice-error");
+    return false;
+  }
+  if (usingKnowledge && selectedKnowledgeFileIds.length === 0) {
+    setNotice("Select at least one local file before asking a question.", "notice-error");
     return false;
   }
 
@@ -621,26 +815,28 @@ async function submit(event) {
     }
   }
 
-  if (chatHistory.length > chatLimits.max_history_messages) {
+  if (!usingKnowledge && chatHistory.length > chatLimits.max_history_messages) {
     setNotice("This conversation has reached its limit. Start a new conversation to continue.", "notice-error");
     newConversationButton.focus();
     return false;
   }
 
-  if (contextSizeBytes(chatHistory, "") >= chatLimits.max_context_bytes) {
+  if (!usingKnowledge && contextSizeBytes(chatHistory, "") >= chatLimits.max_context_bytes) {
     setNotice("There is no context space for another message. Start a new conversation to continue.", "notice-limit");
     newConversationButton.focus();
     return false;
   }
 
-  if (contextSizeBytes(chatHistory, message) > chatLimits.max_context_bytes) {
-    setNotice("This message and conversation exceed the context limit. Shorten your message or start a new conversation.", "notice-error");
+  if (contextSizeBytes(usingKnowledge ? [] : chatHistory, message) > chatLimits.max_context_bytes) {
+    setNotice(usingKnowledge
+      ? "This question exceeds the context limit. Shorten the question and try again."
+      : "This message and conversation exceed the context limit. Shorten your message or start a new conversation.", "notice-error");
     input.focus();
     return false;
   }
 
-  const pendingMessage = appendMessage("user", message, true);
-  const shouldStream = streamToggle.checked;
+  const pendingMessage = appendMessage("user", message, true, null, null, usingKnowledge);
+  const shouldStream = !usingKnowledge && streamToggle.checked;
   let streamedArticle = null;
   let streamedText = "";
   const requestHistory = chatHistory.slice();
@@ -671,7 +867,8 @@ async function submit(event) {
       });
       reply = { ...streamedReply, content: streamedText };
     } else {
-      reply = await sendMessage(message, requestHistory);
+      reply = await sendMessage(message, requestHistory,
+        usingKnowledge ? selectedKnowledgeFileIds.slice() : null);
     }
     const answer = reply.content;
     if (requestId !== chatSequence || pageUnloading) return false;
@@ -691,26 +888,30 @@ async function submit(event) {
         streamedArticle.append(status);
       }
     } else {
-      appendMessage("assistant", answer, false, reply.finishReason);
+      appendMessage("assistant", answer, false, reply.finishReason, reply.metadata, usingKnowledge);
     }
-    chatHistory.push(
-      { role: "user", content: message },
-      { role: "assistant", content: answer }
-    );
-    activeRecord.messages.push(
-      { role: "user", content: message },
-      { role: "assistant", content: answer, finish_reason: reply.finishReason }
-    );
-    if (activeRecord.messages.length === 2) activeRecord.title = Array.from(message.replace(/\s+/g, " ").trim()).slice(0, 50).join("");
-    activeRecord.updatedAt = new Date().toISOString();
-    unsavedChanges = true;
     input.value = "";
-    await persistCurrent();
-    if (chatHistory.length > chatLimits.max_history_messages) {
-      const maxConversationPairs = Math.floor(chatLimits.max_history_messages / 2) + 1;
-      setNotice("You have reached the limit of " + maxConversationPairs + " exchanges. Start a new conversation to continue.", "notice-limit");
-    } else if (contextSizeBytes(chatHistory, "") >= chatLimits.max_context_bytes) {
-      setNotice("There is no context space for another message. Start a new conversation to continue.", "notice-limit");
+    if (!usingKnowledge) {
+      chatHistory.push(
+        { role: "user", content: message },
+        { role: "assistant", content: answer }
+      );
+      activeRecord.messages.push(
+        { role: "user", content: message },
+        { role: "assistant", content: answer, finish_reason: reply.finishReason }
+      );
+      if (activeRecord.messages.length === 2) activeRecord.title = Array.from(message.replace(/\s+/g, " ").trim()).slice(0, 50).join("");
+      activeRecord.updatedAt = new Date().toISOString();
+      unsavedChanges = true;
+      await persistCurrent();
+      if (chatHistory.length > chatLimits.max_history_messages) {
+        const maxConversationPairs = Math.floor(chatLimits.max_history_messages / 2) + 1;
+        setNotice("You have reached the limit of " + maxConversationPairs + " exchanges. Start a new conversation to continue.", "notice-limit");
+      } else if (contextSizeBytes(chatHistory, "") >= chatLimits.max_context_bytes) {
+        setNotice("There is no context space for another message. Start a new conversation to continue.", "notice-limit");
+      } else {
+        setNotice("");
+      }
     } else {
       setNotice("");
     }
@@ -946,6 +1147,7 @@ window.addEventListener("beforeunload", (event) => {
 
 form.addEventListener("submit", submit);
 streamToggle.addEventListener("change", setComposerState);
+knowledgeToggle.addEventListener("change", changeKnowledgeMode);
 stopButton.addEventListener("click", () => {
   if (!chatInFlight || !streamingActive || chatStopRequested) return;
   chatStopRequested = true;
@@ -1001,9 +1203,7 @@ window.addEventListener("pageshow", (event) => {
 });
 
 async function initializePage() {
-  try { await loadChatLimits(); }
-  catch { /* The notice and composer state keep chat limits visibly unavailable. */ }
-  await initializeHistory();
+  await Promise.allSettled([loadChatLimits(), initializeHistory(), loadKnowledgeFiles()]);
 }
 
 setComposerState();
